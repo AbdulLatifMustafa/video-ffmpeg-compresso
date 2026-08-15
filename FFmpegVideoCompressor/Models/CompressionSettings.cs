@@ -13,6 +13,7 @@ namespace FFmpegVideoCompressor.Models
         public string Tune { get; set; } = "None";
         public string PixelFormat { get; set; } = "yuv420p";
         public string Resolution { get; set; } = "Original";
+        public string ScaleMode { get; set; } = "Fit"; // "Fit", "Crop", "BlurBg", "Stretch"
         public int? CustomWidth { get; set; }
         public int? CustomHeight { get; set; }
         public string Fps { get; set; } = "Original";

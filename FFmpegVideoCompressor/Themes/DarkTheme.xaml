@@ -19,6 +19,7 @@
     <Color x:Key="ColorDangerHover">#F87171</Color>
     <Color x:Key="ColorWarning">#F59E0B</Color>
     <Color x:Key="ColorCyan">#06B6D4</Color>
+    <Color x:Key="ColorMagenta">#EC4899</Color>
 
     <Color x:Key="ColorTextPrimary">#F8FAFC</Color>
     <Color x:Key="ColorTextSecondary">#94A3B8</Color>
@@ -42,6 +43,7 @@
     <SolidColorBrush x:Key="BrushDangerHover" Color="{StaticResource ColorDangerHover}"/>
     <SolidColorBrush x:Key="BrushWarning" Color="{StaticResource ColorWarning}"/>
     <SolidColorBrush x:Key="BrushCyan" Color="{StaticResource ColorCyan}"/>
+    <SolidColorBrush x:Key="BrushMagenta" Color="{StaticResource ColorMagenta}"/>
 
     <SolidColorBrush x:Key="BrushTextPrimary" Color="{StaticResource ColorTextPrimary}"/>
     <SolidColorBrush x:Key="BrushTextSecondary" Color="{StaticResource ColorTextSecondary}"/>
@@ -84,6 +86,8 @@
     <Geometry x:Key="GeomGem">M18 2H6L2 8.5 12 22 22 8.5 18 2zM7.14 4h9.72l2.42 3.63H4.72L7.14 4zM12 18.52L5.85 9.63h12.3L12 18.52z</Geometry>
     <Geometry x:Key="GeomBox">M20 2H4a2 2 0 0 0-2 2v3.8l.05.2L4 13v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7l1.95-5V4a2 2 0 0 0-2-2zM4 4h16v3.2L18.7 8H5.3L4 7.2V4zm14 16H6v-7h12v7zm-2-5H8v-2h8v2z</Geometry>
     <Geometry x:Key="GeomChevronDown">M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z</Geometry>
+    <Geometry x:Key="GeomMobile">M17 1.01L7 1c-1.1 0-2 .9-2 2v18c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z</Geometry>
+    <Geometry x:Key="GeomInstagram">M12 2.163c3.204 0 3.584.012 4.85.07 3.252.143 4.771 1.69 4.914 4.914.058 1.265.069 1.645.069 4.849 0 3.205-.012 3.584-.069 4.849-.149 3.225-1.664 4.771-4.914 4.914-1.266.058-1.644.07-4.85.07-3.204 0-3.584-.012-4.849-.07-3.26-.149-4.771-1.699-4.914-4.92-.058-1.265-.07-1.644-.07-4.849 0-3.204.013-3.583.07-4.849.149-3.227 1.664-4.771 4.914-4.914 1.265-.058 1.645-.07 4.849-.07M12 0C8.741 0 8.333.014 7.053.072 2.695.272.273 2.69.073 7.052.014 8.333 0 8.741 0 12c0 3.259.014 3.668.072 4.948.2 4.358 2.618 6.78 6.98 6.98 1.281.058 1.689.072 4.948.072 3.259 0 3.668-.014 4.948-.072 4.354-.2 6.782-2.618 6.979-6.98.059-1.28.073-1.689.073-4.948 0-3.259-.014-3.667-.072-4.947-.196-4.354-2.617-6.78-6.979-6.98C15.668.014 15.259 0 12 0zm0 5.838a6.162 6.162 0 1 0 0 12.324 6.162 6.162 0 0 0 0-12.324zM12 16a4 4 0 1 1 0-8 4 4 0 0 1 0 8zm6.406-11.845a1.44 1.44 0 1 0 0 2.881 1.44 1.44 0 0 0 0-2.881z</Geometry>
 
     <!-- Modern Typography Styles -->
     <Style TargetType="TextBlock">

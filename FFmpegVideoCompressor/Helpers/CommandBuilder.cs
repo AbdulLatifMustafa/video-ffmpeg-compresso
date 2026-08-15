@@ -264,28 +264,68 @@ namespace FFmpegVideoCompressor.Helpers
 
         private static string BuildVideoFilter(CompressionSettings settings)
         {
-            string res = settings.Resolution;
-            if (string.IsNullOrWhiteSpace(res) || res.Equals("Original", StringComparison.OrdinalIgnoreCase))
+            string res = settings.Resolution?.Trim() ?? "Original";
+            if (string.IsNullOrWhiteSpace(res) || res.StartsWith("Original", StringComparison.OrdinalIgnoreCase))
                 return string.Empty;
+
+            int targetWidth = 0;
+            int targetHeight = 0;
 
             if (res.Equals("Custom", StringComparison.OrdinalIgnoreCase))
             {
-                int w = settings.CustomWidth ?? -2;
-                int h = settings.CustomHeight ?? -2;
-                if (w > 0 && h > 0) return $"scale={w}:{h}";
-                if (w > 0) return $"scale={w}:-2";
-                if (h > 0) return $"scale=-2:{h}";
-                return string.Empty;
+                targetWidth = settings.CustomWidth ?? -2;
+                targetHeight = settings.CustomHeight ?? -2;
             }
-
-            // e.g. "1920x1080"
-            var parts = res.Split('x');
-            if (parts.Length == 2 && int.TryParse(parts[0], out int width) && int.TryParse(parts[1], out int height))
+            else
             {
-                return $"scale={width}:{height}";
+                // Match patterns like "1080x1920", "1920x1080 (YouTube 1080p)", "720x1280 (Shorts)", etc.
+                var match = Regex.Match(res, @"(\d+)\s*[xX:]\s*(\d+)");
+                if (match.Success && int.TryParse(match.Groups[1].Value, out int w) && int.TryParse(match.Groups[2].Value, out int h))
+                {
+                    targetWidth = w;
+                    targetHeight = h;
+                }
             }
 
-            return string.Empty;
+            if (targetWidth <= 0 && targetHeight <= 0)
+                return string.Empty;
+
+            // Single dimension custom scaling
+            if (targetWidth <= 0 && targetHeight > 0) return $"scale=-2:{targetHeight},setsar=1";
+            if (targetHeight <= 0 && targetWidth > 0) return $"scale={targetWidth}:-2,setsar=1";
+
+            string scaleMode = settings.ScaleMode?.ToLowerInvariant() ?? "crop";
+
+            if (scaleMode.Contains("left"))
+            {
+                // Crop to fill focusing on the left side
+                return $"scale={targetWidth}:{targetHeight}:force_original_aspect_ratio=increase,crop={targetWidth}:{targetHeight}:0:(ih-{targetHeight})/2,setsar=1";
+            }
+            else if (scaleMode.Contains("right"))
+            {
+                // Crop to fill focusing on the right side
+                return $"scale={targetWidth}:{targetHeight}:force_original_aspect_ratio=increase,crop={targetWidth}:{targetHeight}:(iw-{targetWidth}):(ih-{targetHeight})/2,setsar=1";
+            }
+            else if (scaleMode.Contains("crop") || scaleMode.Contains("fill") || scaleMode.Contains("full"))
+            {
+                // Full screen center crop (Ideal for 9:16 YouTube Shorts / TikTok filling 100% of the screen without bars)
+                return $"scale={targetWidth}:{targetHeight}:force_original_aspect_ratio=increase,crop={targetWidth}:{targetHeight}:(iw-{targetWidth})/2:(ih-{targetHeight})/2,setsar=1";
+            }
+            else if (scaleMode.Contains("blur") || scaleMode.Contains("bg"))
+            {
+                // Blurred Background for Shorts / Landscape transformation
+                return $"split[main][bg];[bg]scale={targetWidth}:{targetHeight}:force_original_aspect_ratio=increase,crop={targetWidth}:{targetHeight},boxblur=25:5[blurred];[main]scale={targetWidth}:{targetHeight}:force_original_aspect_ratio=decrease[fg];[blurred][fg]overlay=(W-w)/2:(H-h)/2,setsar=1";
+            }
+            else if (scaleMode.Contains("stretch") || scaleMode.Contains("direct"))
+            {
+                // Exact stretch / direct scale
+                return $"scale={targetWidth}:{targetHeight},setsar=1";
+            }
+            else
+            {
+                // Default "Fit" with padding (Letterbox/Pillarbox with black bars, keeps original aspect ratio)
+                return $"scale={targetWidth}:{targetHeight}:force_original_aspect_ratio=decrease,pad={targetWidth}:{targetHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1";
+            }
         }
 
         private static string BuildFpsArgument(CompressionSettings settings)

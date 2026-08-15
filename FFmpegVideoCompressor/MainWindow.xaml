@@ -288,7 +288,7 @@
                                     </Grid>
 
                                     <!-- Resolution & FPS (2 columns) -->
-                                    <Grid Margin="0,0,0,4">
+                                    <Grid Margin="0,0,0,8">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="8"/>
@@ -303,6 +303,10 @@
                                             <ComboBox x:Name="cmbFps" SelectionChanged="cmbFps_SelectionChanged"/>
                                         </StackPanel>
                                     </Grid>
+
+                                    <!-- Framing / Scale Mode (Fit / Crop / Blur Background for Shorts / Stretch) -->
+                                    <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[ScaleMode]}" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
+                                    <ComboBox x:Name="cmbScaleMode" SelectionChanged="OnSettingChanged"/>
                                 </StackPanel>
                             </Border>
 
@@ -318,6 +322,8 @@
                                             <RowDefinition Height="Auto"/>
                                             <RowDefinition Height="6"/>
                                             <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="6"/>
+                                            <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*"/>
@@ -325,7 +331,7 @@
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
 
-                                        <!-- YouTube Preset -->
+                                        <!-- YouTube Landscape Preset -->
                                         <Button Grid.Row="0" Grid.Column="0" Style="{StaticResource ModernButton}" Height="50" Click="btnPresetYt_Click">
                                             <Grid Width="180">
                                                 <Grid.ColumnDefinitions>
@@ -340,8 +346,23 @@
                                             </Grid>
                                         </Button>
 
+                                        <!-- YouTube Shorts Preset -->
+                                        <Button Grid.Row="0" Grid.Column="2" Style="{StaticResource ModernButton}" Height="50" Click="btnPresetShorts_Click">
+                                            <Grid Width="180">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Path Data="{StaticResource GeomMobile}" Fill="{StaticResource BrushDanger}" Width="20" Height="20" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[PresetShortsTitle]}" FontWeight="Bold" FontSize="12"/>
+                                                    <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[PresetShortsDesc]}" FontSize="10" Foreground="{StaticResource BrushTextSecondary}"/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </Button>
+
                                         <!-- High Quality Preset -->
-                                        <Button Grid.Row="0" Grid.Column="2" Style="{StaticResource ModernButton}" Height="50" Click="btnPresetHq_Click">
+                                        <Button Grid.Row="2" Grid.Column="0" Style="{StaticResource ModernButton}" Height="50" Click="btnPresetHq_Click">
                                             <Grid Width="180">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="Auto"/>
@@ -356,7 +377,7 @@
                                         </Button>
 
                                         <!-- Small File Preset -->
-                                        <Button Grid.Row="2" Grid.Column="0" Style="{StaticResource ModernButton}" Height="50" Click="btnPresetSmall_Click">
+                                        <Button Grid.Row="2" Grid.Column="2" Style="{StaticResource ModernButton}" Height="50" Click="btnPresetSmall_Click">
                                             <Grid Width="180">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="Auto"/>
@@ -371,7 +392,7 @@
                                         </Button>
 
                                         <!-- Fast Encode Preset -->
-                                        <Button Grid.Row="2" Grid.Column="2" Style="{StaticResource ModernButton}" Height="50" Click="btnPresetFast_Click">
+                                        <Button Grid.Row="4" Grid.Column="0" Style="{StaticResource ModernButton}" Height="50" Click="btnPresetFast_Click">
                                             <Grid Width="180">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="Auto"/>
@@ -381,6 +402,21 @@
                                                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                                     <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[PresetFastTitle]}" FontWeight="Bold" FontSize="12"/>
                                                     <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[PresetFastDesc]}" FontSize="10" Foreground="{StaticResource BrushTextSecondary}"/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </Button>
+
+                                        <!-- Instagram Square Preset -->
+                                        <Button Grid.Row="4" Grid.Column="2" Style="{StaticResource ModernButton}" Height="50" Click="btnPresetInstagram_Click">
+                                            <Grid Width="180">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Path Data="{StaticResource GeomInstagram}" Fill="{StaticResource BrushMagenta}" Width="20" Height="20" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[PresetInstaTitle]}" FontWeight="Bold" FontSize="12"/>
+                                                    <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[PresetInstaDesc]}" FontSize="10" Foreground="{StaticResource BrushTextSecondary}"/>
                                                 </StackPanel>
                                             </Grid>
                                         </Button>

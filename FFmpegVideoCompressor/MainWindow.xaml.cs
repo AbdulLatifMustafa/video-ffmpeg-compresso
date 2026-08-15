@@ -86,8 +86,32 @@ namespace FFmpegVideoCompressor
             cmbHwAccel.ItemsSource = new[] { "CPU", "NVIDIA NVENC", "Intel QSV", "AMD AMF", "Auto" };
             cmbPreset.ItemsSource = new[] { "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo" };
             cmbTune.ItemsSource = new[] { "None", "film", "animation", "grain", "stillimage", "fastdecode", "zerolatency" };
-            cmbPixFmt.ItemsSource = new[] { "Auto", "yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le" };
-            cmbResolution.ItemsSource = new[] { "Original", "3840x2160", "2560x1440", "1920x1080", "1280x720", "854x480", "640x360" };
+            cmbResolution.ItemsSource = new[]
+            {
+                "Original",
+                "1080x1920 (YouTube Shorts / 9:16)",
+                "720x1280 (Shorts 720p / 9:16)",
+                "2160x3840 (Shorts 4K / 9:16)",
+                "1920x1080 (YouTube 1080p / 16:9)",
+                "1280x720 (YouTube 720p / 16:9)",
+                "2560x1440 (YouTube 2K / 16:9)",
+                "3840x2160 (YouTube 4K / 16:9)",
+                "854x480 (480p SD / 16:9)",
+                "640x360 (360p SD / 16:9)",
+                "1080x1080 (Square 1:1 / Instagram)",
+                "720x720 (Square 1:1)"
+            };
+
+            cmbScaleMode.ItemsSource = new[]
+            {
+                "Full Screen (Crop to Fill - ملء الشاشة 9:16)",
+                "Full Screen - Left Focus (التركيز على اليسار)",
+                "Full Screen - Right Focus (التركيز على اليمين)",
+                "Blurred Background (خلفية ضبابية)",
+                "Fit (Letterbox/Pillarbox - أشرطة سوداء)",
+                "Stretch (تمديد مباشر)"
+            };
+
             cmbFps.ItemsSource = new[] { "Original", "24", "25", "30", "50", "60" };
 
             cmbAudioCodec.ItemsSource = new[] { "AAC", "MP3", "Opus", "Vorbis", "Copy", "Disable Audio" };
@@ -288,6 +312,7 @@ namespace FFmpegVideoCompressor
             SetComboValue(cmbTune, "None", "None");
             SetComboValue(cmbPixFmt, "yuv420p", "yuv420p");
             SetComboValue(cmbResolution, "Original", "Original");
+            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
             SetComboValue(cmbFps, "Original", "Original");
 
             SetComboValue(cmbAudioCodec, s.DefaultAudioCodec, "AAC");
@@ -302,8 +327,21 @@ namespace FFmpegVideoCompressor
 
         private static void SetComboValue(ComboBox cb, string? value, string defaultValue)
         {
+            if (cb == null) return;
             string val = string.IsNullOrWhiteSpace(value) ? defaultValue : value;
-            cb.SelectedItem = val;
+
+            foreach (var item in cb.Items)
+            {
+                string? itemStr = item?.ToString();
+                if (itemStr != null && (itemStr.Equals(val, StringComparison.OrdinalIgnoreCase) || 
+                                        itemStr.StartsWith(val, StringComparison.OrdinalIgnoreCase) ||
+                                        val.StartsWith(itemStr, StringComparison.OrdinalIgnoreCase)))
+                {
+                    cb.SelectedItem = item;
+                    return;
+                }
+            }
+
             if (cb.SelectedIndex < 0 && cb.Items.Count > 0) cb.SelectedIndex = 0;
         }
 
@@ -549,14 +587,35 @@ namespace FFmpegVideoCompressor
             SetComboValue(cmbPreset, "medium", "medium");
             SetComboValue(cmbTune, "None", "None");
             SetComboValue(cmbResolution, "1920x1080", "1920x1080");
+            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
             SetComboValue(cmbFps, "Original", "Original");
             SetComboValue(cmbAudioCodec, "AAC", "AAC");
-            SetComboValue(cmbAudioBitrate, "160k", "160k");
+            SetComboValue(cmbAudioBitrate, "192k", "192k");
             SetComboValue(cmbContainer, "MP4", "MP4");
             chkFastStart.IsChecked = true;
             _suppressPreviewUpdate = false;
             UpdateCommandPreview();
-            AppendLog("[PRESET] Applied 'YouTube 1080p' preset.");
+            AppendLog("[PRESET] Applied 'YouTube Landscape (1080p / 16:9)' preset.");
+        }
+
+        private void btnPresetShorts_Click(object sender, RoutedEventArgs e)
+        {
+            _suppressPreviewUpdate = true;
+            SetComboValue(cmbVideoCodec, "libx264", "libx264");
+            SetComboValue(cmbHwAccel, "CPU", "CPU");
+            sliderCrf.Value = 20;
+            SetComboValue(cmbPreset, "medium", "medium");
+            SetComboValue(cmbTune, "None", "None");
+            SetComboValue(cmbResolution, "1080x1920", "1080x1920");
+            SetComboValue(cmbScaleMode, "Full Screen", "Full Screen (Crop to Fill - ملء الشاشة 9:16)");
+            SetComboValue(cmbFps, "Original", "Original");
+            SetComboValue(cmbAudioCodec, "AAC", "AAC");
+            SetComboValue(cmbAudioBitrate, "192k", "192k");
+            SetComboValue(cmbContainer, "MP4", "MP4");
+            chkFastStart.IsChecked = true;
+            _suppressPreviewUpdate = false;
+            UpdateCommandPreview();
+            AppendLog("[PRESET] Applied 'YouTube Shorts (1080x1920 / 9:16 Full Screen)' preset.");
         }
 
         private void btnPresetHq_Click(object sender, RoutedEventArgs e)
@@ -568,6 +627,7 @@ namespace FFmpegVideoCompressor
             SetComboValue(cmbPreset, "slow", "slow");
             SetComboValue(cmbTune, "None", "None");
             SetComboValue(cmbResolution, "Original", "Original");
+            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
             SetComboValue(cmbFps, "Original", "Original");
             SetComboValue(cmbAudioCodec, "AAC", "AAC");
             SetComboValue(cmbAudioBitrate, "192k", "192k");
@@ -587,6 +647,7 @@ namespace FFmpegVideoCompressor
             SetComboValue(cmbPreset, "slow", "slow");
             SetComboValue(cmbTune, "None", "None");
             SetComboValue(cmbResolution, "Original", "Original");
+            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
             SetComboValue(cmbFps, "Original", "Original");
             SetComboValue(cmbAudioCodec, "AAC", "AAC");
             SetComboValue(cmbAudioBitrate, "128k", "128k");
@@ -606,6 +667,7 @@ namespace FFmpegVideoCompressor
             SetComboValue(cmbPreset, "fast", "fast");
             SetComboValue(cmbTune, "None", "None");
             SetComboValue(cmbResolution, "Original", "Original");
+            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
             SetComboValue(cmbFps, "Original", "Original");
             SetComboValue(cmbAudioCodec, "AAC", "AAC");
             SetComboValue(cmbAudioBitrate, "128k", "128k");
@@ -614,6 +676,26 @@ namespace FFmpegVideoCompressor
             _suppressPreviewUpdate = false;
             UpdateCommandPreview();
             AppendLog("[PRESET] Applied 'Fast Encode' (H.264 Fast) preset.");
+        }
+
+        private void btnPresetInstagram_Click(object sender, RoutedEventArgs e)
+        {
+            _suppressPreviewUpdate = true;
+            SetComboValue(cmbVideoCodec, "libx264", "libx264");
+            SetComboValue(cmbHwAccel, "CPU", "CPU");
+            sliderCrf.Value = 20;
+            SetComboValue(cmbPreset, "medium", "medium");
+            SetComboValue(cmbTune, "None", "None");
+            SetComboValue(cmbResolution, "1080x1080", "1080x1080");
+            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
+            SetComboValue(cmbFps, "Original", "Original");
+            SetComboValue(cmbAudioCodec, "AAC", "AAC");
+            SetComboValue(cmbAudioBitrate, "160k", "160k");
+            SetComboValue(cmbContainer, "MP4", "MP4");
+            chkFastStart.IsChecked = true;
+            _suppressPreviewUpdate = false;
+            UpdateCommandPreview();
+            AppendLog("[PRESET] Applied 'Instagram Square (1080x1080 / 1:1)' preset.");
         }
 
         #endregion
@@ -631,6 +713,7 @@ namespace FFmpegVideoCompressor
                 Tune = cmbTune.SelectedItem?.ToString() ?? "None",
                 PixelFormat = cmbPixFmt.SelectedItem?.ToString() ?? "yuv420p",
                 Resolution = cmbResolution.SelectedItem?.ToString() ?? "Original",
+                ScaleMode = cmbScaleMode?.SelectedItem?.ToString() ?? "Fit",
                 Fps = cmbFps.SelectedItem?.ToString() ?? "Original",
                 AudioCodec = cmbAudioCodec.SelectedItem?.ToString() ?? "AAC",
                 AudioBitrate = cmbAudioBitrate.SelectedItem?.ToString() ?? "160k",

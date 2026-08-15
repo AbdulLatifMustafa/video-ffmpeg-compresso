@@ -117,6 +117,7 @@ namespace FFmpegVideoCompressor.Services
             _en["Tune"] = "Tune Profile";
             _en["PixFmt"] = "Pixel Format";
             _en["Resolution"] = "Resolution Scale";
+            _en["ScaleMode"] = "Framing / Scale Mode";
             _en["Fps"] = "Frame Rate (FPS)";
 
             _en["AudioOutputSettings"] = "Audio & Destination Settings";
@@ -130,13 +131,17 @@ namespace FFmpegVideoCompressor.Services
             _en["PresetsOutput"] = "Quick Optimization Presets";
             _en["QuickPresets"] = "Quick Presets";
             _en["PresetYtTitle"] = "YouTube 1080p";
-            _en["PresetYtDesc"] = "H.264 • 1080p • CRF 20";
+            _en["PresetYtDesc"] = "16:9 • H.264 • 1080p";
+            _en["PresetShortsTitle"] = "YouTube Shorts";
+            _en["PresetShortsDesc"] = "9:16 • 1080x1920 • Vertical";
             _en["PresetHqTitle"] = "High Quality";
             _en["PresetHqDesc"] = "H.265 • Slow • CRF 18";
             _en["PresetSmallTitle"] = "Small File";
             _en["PresetSmallDesc"] = "H.265 • CRF 26 • 128k";
             _en["PresetFastTitle"] = "Fast Encode";
             _en["PresetFastDesc"] = "H.264 • Fast • CRF 23";
+            _en["PresetInstaTitle"] = "Instagram (1:1)";
+            _en["PresetInstaDesc"] = "1:1 • 1080x1080 • Square";
             _en["OutputFolder"] = "Output Directory";
             _en["OutputFilename"] = "Output File Name";
 
@@ -233,6 +238,7 @@ namespace FFmpegVideoCompressor.Services
             _ar["Tune"] = "الضبط الدقيق (Tune)";
             _ar["PixFmt"] = "صيغة الألوان (Pixel Format)";
             _ar["Resolution"] = "أبعاد الفيديو (Resolution)";
+            _ar["ScaleMode"] = "نمط التأطير والتحجيم (Scale Mode)";
             _ar["Fps"] = "معدل الإطارات (FPS)";
 
             _ar["AudioOutputSettings"] = "إعدادات الصوت ومكان الحفظ";
@@ -246,13 +252,17 @@ namespace FFmpegVideoCompressor.Services
             _ar["PresetsOutput"] = "القوالب الجاهزة للضغط السريع";
             _ar["QuickPresets"] = "قوالب سريعة";
             _ar["PresetYtTitle"] = "يوتيوب 1080p";
-            _ar["PresetYtDesc"] = "H.264 • 1080p • CRF 20";
+            _ar["PresetYtDesc"] = "16:9 • H.264 • 1080p";
+            _ar["PresetShortsTitle"] = "يوتيوب شورتس (9:16)";
+            _ar["PresetShortsDesc"] = "9:16 عمودي • 1080x1920";
             _ar["PresetHqTitle"] = "جودة عالية فائقة";
             _ar["PresetHqDesc"] = "H.265 • Slow • CRF 18";
             _ar["PresetSmallTitle"] = "أصغر حجم ممكن";
             _ar["PresetSmallDesc"] = "H.265 • CRF 26 • 128k";
             _ar["PresetFastTitle"] = "ضغط سريع";
             _ar["PresetFastDesc"] = "H.264 • Fast • CRF 23";
+            _ar["PresetInstaTitle"] = "مربع إنستغرام (1:1)";
+            _ar["PresetInstaDesc"] = "1:1 مربع • 1080x1080";
             _ar["OutputFolder"] = "مجلد الحفظ";
             _ar["OutputFilename"] = "اسم الملف الناتج";
 
