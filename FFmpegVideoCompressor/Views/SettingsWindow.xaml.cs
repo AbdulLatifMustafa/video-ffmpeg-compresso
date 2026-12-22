@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using Microsoft.Win32;
 using FFmpegVideoCompressor.Data;
 using FFmpegVideoCompressor.Models;
@@ -10,16 +11,29 @@ namespace FFmpegVideoCompressor.Views
 {
     public partial class SettingsWindow : Window
     {
-        private readonly SettingsService _settingsService;
-        private readonly FFmpegService _ffmpegService;
+        private readonly ISettingsService _settingsService;
+        private readonly IFFmpegService _ffmpegService;
         private readonly DatabaseService _dbService;
+        private readonly ILocalizationService _locService;
+        private readonly IThemeService _themeService;
 
-        public SettingsWindow(SettingsService settingsService, FFmpegService ffmpegService, DatabaseService dbService)
+        private readonly AppThemeMode _initialTheme;
+        private readonly AppLanguage _initialLanguage;
+        private bool _suppressLiveChanges = false;
+
+        public SettingsWindow(ISettingsService settingsService, IFFmpegService ffmpegService, DatabaseService dbService)
         {
             InitializeComponent();
             _settingsService = settingsService;
             _ffmpegService = ffmpegService;
             _dbService = dbService;
+            _locService = LocalizationService.Instance;
+            _themeService = ThemeService.Instance;
+
+            _initialTheme = _themeService.CurrentMode;
+            _initialLanguage = _locService.CurrentLanguage;
+
+            _themeService.ApplyWindowChrome(this);
 
             PopulateDropdowns();
             LoadSettings();
@@ -27,17 +41,43 @@ namespace FFmpegVideoCompressor.Views
 
         private void PopulateDropdowns()
         {
+            _suppressLiveChanges = true;
+
+            PopulateThemeDropdown();
+            cmbLanguage.ItemsSource = new[]
+            {
+                new ComboOption("Arabic", "العربية"),
+                new ComboOption("English", "English")
+            };
+
             cmbVideoCodec.ItemsSource = new[] { "libx264", "libx265", "libvpx-vp9", "libaom-av1", "mpeg4" };
             cmbHwAccel.ItemsSource = new[] { "CPU", "NVIDIA NVENC", "Intel QSV", "AMD AMF", "Auto" };
             cmbPreset.ItemsSource = new[] { "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo" };
             cmbAudioCodec.ItemsSource = new[] { "AAC", "MP3", "Opus", "Vorbis", "Copy", "Disable Audio" };
             cmbAudioBitrate.ItemsSource = new[] { "64k", "96k", "128k", "160k", "192k", "256k", "320k" };
             cmbContainer.ItemsSource = new[] { "MP4", "MKV", "WebM", "MOV", "AVI" };
+
+            _suppressLiveChanges = false;
+        }
+
+        private void PopulateThemeDropdown()
+        {
+            cmbTheme.ItemsSource = new[]
+            {
+                new ComboOption("System", _locService.Get("ThemeSystemDesc")),
+                new ComboOption("Dark", _locService.Get("ThemeDarkDesc")),
+                new ComboOption("Light", _locService.Get("ThemeLightDesc"))
+            };
         }
 
         private void LoadSettings()
         {
+            _suppressLiveChanges = true;
+
             var s = _settingsService.CurrentSettings;
+
+            SelectOption(cmbTheme, s.Theme, "System");
+            SelectOption(cmbLanguage, s.Language, _locService.CurrentLanguage.ToString());
 
             txtFfmpegPath.Text = s.FFmpegPath;
             txtFfprobePath.Text = s.FFprobePath;
@@ -65,14 +105,61 @@ namespace FFmpegVideoCompressor.Views
             chkFastStart.IsChecked = s.EnableFastStart;
             chkDeleteIncomplete.IsChecked = s.DeleteIncompleteOutput;
 
-            txtDbPath.Text = $"Database File: {_dbService.DatabasePath}";
+            txtDbPath.Text = $"{_locService.Get("DatabaseLabel")}: {_dbService.DatabasePath}";
+            txtLogsPath.Text = $"{_locService.Get("LogsFolderLabel")}: {LoggerService.Instance.LogsDirectory}";
+
+            _suppressLiveChanges = false;
+        }
+
+        private static void SelectOption(ComboBox cb, string? value, string fallback)
+        {
+            string target = string.IsNullOrWhiteSpace(value) ? fallback : value;
+            foreach (var item in cb.Items)
+            {
+                if (item is ComboOption opt && opt.Value.Equals(target, StringComparison.OrdinalIgnoreCase))
+                {
+                    cb.SelectedItem = item;
+                    return;
+                }
+            }
+            if (cb.Items.Count > 0) cb.SelectedIndex = 0;
+        }
+
+        private void cmbTheme_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_suppressLiveChanges) return;
+            if (cmbTheme.SelectedItem is ComboOption opt)
+            {
+                _themeService.ApplyTheme(ThemeService.ParseMode(opt.Value));
+            }
+        }
+
+        private void cmbLanguage_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_suppressLiveChanges) return;
+            if (cmbLanguage.SelectedItem is ComboOption opt)
+            {
+                var nextLang = opt.Value.Equals("Arabic", StringComparison.OrdinalIgnoreCase)
+                    ? AppLanguage.Arabic
+                    : AppLanguage.English;
+
+                _locService.SetLanguage(nextLang);
+
+                string selectedTheme = (cmbTheme.SelectedItem as ComboOption)?.Value ?? "System";
+                _suppressLiveChanges = true;
+                PopulateThemeDropdown();
+                SelectOption(cmbTheme, selectedTheme, "System");
+                txtDbPath.Text = $"{_locService.Get("DatabaseLabel")}: {_dbService.DatabasePath}";
+            txtLogsPath.Text = $"{_locService.Get("LogsFolderLabel")}: {LoggerService.Instance.LogsDirectory}";
+                _suppressLiveChanges = false;
+            }
         }
 
         private void btnBrowseFfmpeg_Click(object sender, RoutedEventArgs e)
         {
             var ofd = new OpenFileDialog
             {
-                Title = "Select ffmpeg.exe",
+                Title = _locService.Get("FfmpegPathLabel"),
                 Filter = "FFmpeg Executable (ffmpeg.exe)|ffmpeg.exe|All Executables (*.exe)|*.exe"
             };
 
@@ -92,7 +179,7 @@ namespace FFmpegVideoCompressor.Views
         {
             var ofd = new OpenFileDialog
             {
-                Title = "Select ffprobe.exe",
+                Title = _locService.Get("FfprobePathLabel"),
                 Filter = "FFprobe Executable (ffprobe.exe)|ffprobe.exe|All Executables (*.exe)|*.exe"
             };
 
@@ -111,11 +198,11 @@ namespace FFmpegVideoCompressor.Views
             {
                 txtFfmpegPath.Text = detectedFFmpeg;
                 txtFfprobePath.Text = detectedFFprobe;
-                MessageBox.Show(this, $"FFmpeg detected successfully:\n{detectedFFmpeg}", "Auto-Detect Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, string.Format(_locService.Get("DlgDetectSuccessMsg"), detectedFFmpeg), _locService.Get("DlgDetectSuccessTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
             }
             else
             {
-                MessageBox.Show(this, "Could not detect ffmpeg.exe automatically.\nPlease browse and select it manually.", "Not Found", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(this, _locService.Get("DlgDetectFailMsg"), _locService.Get("DlgDetectFailTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -123,7 +210,7 @@ namespace FFmpegVideoCompressor.Views
         {
             var ofd = new OpenFileDialog
             {
-                Title = "Select Output Folder",
+                Title = _locService.Get("DlgSelectFolderTitle"),
                 CheckFileExists = false,
                 FileName = "Select Folder"
             };
@@ -138,12 +225,19 @@ namespace FFmpegVideoCompressor.Views
             }
         }
 
+        private void btnOpenLogs_Click(object sender, RoutedEventArgs e)
+        {
+            string logsDir = LoggerService.Instance.LogsDirectory;
+            Directory.CreateDirectory(logsDir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{logsDir}\"") { UseShellExecute = true });
+        }
+
         private void btnClearHistory_Click(object sender, RoutedEventArgs e)
         {
-            if (MessageBox.Show(this, "Are you sure you want to clear all history records from SQLite database?", "Confirm Clear History", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+            if (MessageBox.Show(this, _locService.Get("DlgClearHistoryMsg"), _locService.Get("DlgClearHistoryTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
             {
                 _dbService.ClearHistory();
-                MessageBox.Show(this, "History cleared successfully.", "Cleared", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, _locService.Get("DlgHistoryClearedMsg"), _locService.Get("DlgClearedTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
 
@@ -151,6 +245,8 @@ namespace FFmpegVideoCompressor.Views
         {
             var s = _settingsService.CurrentSettings;
 
+            s.Theme = (cmbTheme.SelectedItem as ComboOption)?.Value ?? "System";
+            s.Language = (cmbLanguage.SelectedItem as ComboOption)?.Value ?? "Arabic";
             s.FFmpegPath = txtFfmpegPath.Text.Trim();
             s.FFprobePath = txtFfprobePath.Text.Trim();
             s.DefaultOutputFolder = txtDefaultOut.Text.Trim();
@@ -172,6 +268,10 @@ namespace FFmpegVideoCompressor.Views
 
         private void btnCancel_Click(object sender, RoutedEventArgs e)
         {
+            // Restore previous appearance if user cancels
+            _themeService.ApplyTheme(_initialTheme);
+            _locService.SetLanguage(_initialLanguage);
+
             DialogResult = false;
             Close();
         }

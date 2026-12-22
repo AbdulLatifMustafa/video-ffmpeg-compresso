@@ -8,6 +8,8 @@ namespace FFmpegVideoCompressor.Helpers
 {
     public static class CommandBuilder
     {
+        private static readonly Regex ResolutionRegex = new(@"(\d+)\s*[xX:]\s*(\d+)", RegexOptions.Compiled);
+
         public static string BuildArguments(string inputPath, string outputPath, CompressionSettings settings, bool includeProgress = false)
         {
             var args = new List<string>();
@@ -279,7 +281,7 @@ namespace FFmpegVideoCompressor.Helpers
             else
             {
                 // Match patterns like "1080x1920", "1920x1080 (YouTube 1080p)", "720x1280 (Shorts)", etc.
-                var match = Regex.Match(res, @"(\d+)\s*[xX:]\s*(\d+)");
+                var match = ResolutionRegex.Match(res);
                 if (match.Success && int.TryParse(match.Groups[1].Value, out int w) && int.TryParse(match.Groups[2].Value, out int h))
                 {
                     targetWidth = w;

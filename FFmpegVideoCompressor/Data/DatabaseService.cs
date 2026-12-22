@@ -578,6 +578,6 @@ namespace FFmpegVideoCompressor.Data
         public string FormattedOutputSize => Helpers.FileSizeHelper.FormatBytes(OutputSize);
         public string FormattedSavedSize => Helpers.FileSizeHelper.FormatBytes(SavedSize);
         public string FormattedReduction => $"{ReductionPct:0.0}%";
-        public string FormattedDuration => TimeSpan.FromSeconds(DurationSeconds).ToString(@"mm\:ss");
+        public string FormattedDuration => Helpers.FileSizeHelper.FormatTime(TimeSpan.FromSeconds(DurationSeconds));
     }
 }

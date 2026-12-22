@@ -8,26 +8,76 @@ using FFmpegVideoCompressor.Models;
 
 namespace FFmpegVideoCompressor.Services
 {
-    public class FFmpegService
+    public class FFmpegService : IFFmpegService
     {
+        private static readonly Regex VersionRegex = new(@"ffmpeg version\s+([^\s]+)", RegexOptions.Compiled);
+
+        private readonly List<string> _missingDependencies = new();
+
         public string FFmpegPath { get; private set; } = string.Empty;
         public string FFprobePath { get; private set; } = string.Empty;
         public FFmpegCapabilities Capabilities { get; private set; } = new();
+        public IReadOnlyList<string> MissingDependencies => _missingDependencies;
 
-        public bool IsConfigured => !string.IsNullOrWhiteSpace(FFmpegPath) && File.Exists(FFmpegPath);
+        public bool IsConfigured => !string.IsNullOrWhiteSpace(FFmpegPath) && File.Exists(FFmpegPath) && Capabilities.IsAvailable;
 
         public async Task<bool> InitializeAsync(string? customFFmpegPath = null, string? customFFprobePath = null)
         {
+            _missingDependencies.Clear();
+
             FFmpegPath = ResolveExecutable("ffmpeg.exe", customFFmpegPath);
             FFprobePath = ResolveExecutable("ffprobe.exe", customFFprobePath);
 
             if (string.IsNullOrWhiteSpace(FFmpegPath))
             {
-                Capabilities = new FFmpegCapabilities { IsAvailable = false };
+                _missingDependencies.Add("ffmpeg.exe");
+                if (string.IsNullOrWhiteSpace(FFprobePath))
+                    _missingDependencies.Add("ffprobe.exe");
+
+                Capabilities = new FFmpegCapabilities { IsAvailable = false, FFmpegVersion = "Not found" };
+                LoggerService.Instance.Warning("FFmpeg executable (ffmpeg.exe) was not found in any search path.");
                 return false;
             }
 
+            // Pre-flight PE import check prevents native Windows "System Error - DLL was not found" popups
+            var depCheck = PeDependencyChecker.CheckExecutable(FFmpegPath);
+            if (!depCheck.IsComplete)
+            {
+                _missingDependencies.AddRange(depCheck.MissingLibraries);
+                Capabilities = new FFmpegCapabilities
+                {
+                    FFmpegPath = FFmpegPath,
+                    FFprobePath = FFprobePath,
+                    IsAvailable = false,
+                    FFmpegVersion = "Missing DLLs"
+                };
+
+                LoggerService.Instance.Error(
+                    $"Missing DLL dependencies for '{FFmpegPath}': {string.Join(", ", depCheck.MissingLibraries)}");
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(FFprobePath))
+            {
+                var probeDepCheck = PeDependencyChecker.CheckExecutable(FFprobePath);
+                if (!probeDepCheck.IsComplete)
+                {
+                    foreach (var dll in probeDepCheck.MissingLibraries)
+                    {
+                        if (!_missingDependencies.Contains(dll, StringComparer.OrdinalIgnoreCase))
+                            _missingDependencies.Add(dll);
+                    }
+                    LoggerService.Instance.Warning(
+                        $"Missing DLL dependencies for '{FFprobePath}': {string.Join(", ", probeDepCheck.MissingLibraries)}");
+                }
+            }
+
             Capabilities = await DiscoverCapabilitiesAsync(FFmpegPath, FFprobePath);
+            if (!Capabilities.IsAvailable)
+            {
+                LoggerService.Instance.Error(
+                    $"FFmpeg executable at '{FFmpegPath}' failed to run. Replace with a complete static FFmpeg build.");
+            }
             return Capabilities.IsAvailable;
         }
 
@@ -99,30 +149,50 @@ namespace FFmpegVideoCompressor.Services
                 IsAvailable = true
             };
 
-            // Version check
-            var verResult = await ProcessHelper.ExecuteAsync(ffmpegPath, "-version", 5000);
-            if (verResult.Success && !string.IsNullOrWhiteSpace(verResult.StandardOutput))
+            // First verify ffmpeg.exe launches cleanly before launching parallel capability scans
+            uint prevErrorMode = PeDependencyChecker.SuppressOsErrorDialogs();
+            ProcessResult verResult;
+            try
             {
-                var match = Regex.Match(verResult.StandardOutput, @"ffmpeg version\s+([^\s]+)");
-                caps.FFmpegVersion = match.Success ? match.Groups[1].Value : "Detected";
+                verResult = await ProcessHelper.ExecuteAsync(ffmpegPath, "-version", 5000);
+            }
+            finally
+            {
+                PeDependencyChecker.RestoreOsErrorDialogs(prevErrorMode);
             }
 
-            // Query Encoders (ffmpeg -encoders)
-            var encResult = await ProcessHelper.ExecuteAsync(ffmpegPath, "-encoders", 10000);
+            if (!verResult.Success || string.IsNullOrWhiteSpace(verResult.StandardOutput))
+            {
+                caps.IsAvailable = false;
+                caps.FFmpegVersion = "Error / Missing DLLs";
+                LoggerService.Instance.Error($"ffmpeg -version failed with exit code {verResult.ExitCode}: {verResult.StandardError.Trim()}");
+                return caps;
+            }
+
+            var match = VersionRegex.Match(verResult.StandardOutput);
+            caps.FFmpegVersion = match.Success ? match.Groups[1].Value : "Detected";
+            LoggerService.Instance.Info($"FFmpeg detected: {ffmpegPath} (version {caps.FFmpegVersion})");
+
+            // Query encoders, hardware accelerators, and formats concurrently for faster startup
+            var encTask = ProcessHelper.ExecuteAsync(ffmpegPath, "-encoders", 10000);
+            var hwTask = ProcessHelper.ExecuteAsync(ffmpegPath, "-hwaccels", 10000);
+            var fmtTask = ProcessHelper.ExecuteAsync(ffmpegPath, "-formats", 10000);
+
+            await Task.WhenAll(encTask, hwTask, fmtTask);
+
+            var encResult = encTask.Result;
             if (encResult.Success && !string.IsNullOrWhiteSpace(encResult.StandardOutput))
             {
                 ParseEncoders(encResult.StandardOutput, caps);
             }
 
-            // Query Hardware Accelerators (ffmpeg -hwaccels)
-            var hwResult = await ProcessHelper.ExecuteAsync(ffmpegPath, "-hwaccels", 10000);
+            var hwResult = hwTask.Result;
             if (hwResult.Success && !string.IsNullOrWhiteSpace(hwResult.StandardOutput))
             {
                 ParseHwAccels(hwResult.StandardOutput, caps);
             }
 
-            // Query Formats (ffmpeg -formats)
-            var fmtResult = await ProcessHelper.ExecuteAsync(ffmpegPath, "-formats", 10000);
+            var fmtResult = fmtTask.Result;
             if (fmtResult.Success && !string.IsNullOrWhiteSpace(fmtResult.StandardOutput))
             {
                 ParseFormats(fmtResult.StandardOutput, caps);

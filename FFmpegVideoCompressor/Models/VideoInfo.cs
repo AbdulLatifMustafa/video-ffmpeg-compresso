@@ -23,9 +23,7 @@ namespace FFmpegVideoCompressor.Models
         public int AudioChannels { get; set; }
         public int AudioSampleRate { get; set; }
 
-        public string FormattedDuration => Duration.TotalHours >= 1
-            ? Duration.ToString(@"hh\:mm\:ss")
-            : Duration.ToString(@"mm\:ss");
+        public string FormattedDuration => Helpers.FileSizeHelper.FormatTime(Duration);
 
         public string FormattedFps => Fps > 0 ? $"{Fps:0.##} fps" : "Unknown";
 

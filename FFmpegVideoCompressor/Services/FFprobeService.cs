@@ -79,28 +79,28 @@ namespace FFmpegVideoCompressor.Services
 
                         if (codecType.Equals("video", StringComparison.OrdinalIgnoreCase) && videoInfo.Width == 0)
                         {
+                            // Skip embedded cover art streams (e.g., attached album art in MP4/MKV)
+                            if (IsAttachedPicture(stream))
+                                continue;
+
                             if (stream.TryGetProperty("codec_name", out var codecProp))
                                 videoInfo.VideoCodec = codecProp.GetString() ?? "Unknown";
 
-                            if (stream.TryGetProperty("width", out var wProp))
-                                videoInfo.Width = wProp.GetInt32();
-
-                            if (stream.TryGetProperty("height", out var hProp))
-                                videoInfo.Height = hProp.GetInt32();
+                            videoInfo.Width = TryGetInt(stream, "width");
+                            videoInfo.Height = TryGetInt(stream, "height");
 
                             if (stream.TryGetProperty("pix_fmt", out var pixProp))
                                 videoInfo.PixelFormat = pixProp.GetString() ?? "Unknown";
 
-                            // Frame rate parsing (r_frame_rate or avg_frame_rate e.g. "30000/1001" or "60/1")
-                            string fpsStr = "";
-                            if (stream.TryGetProperty("r_frame_rate", out var rFpsProp))
-                                fpsStr = rFpsProp.GetString() ?? "";
-                            if (string.IsNullOrWhiteSpace(fpsStr) && stream.TryGetProperty("avg_frame_rate", out var avgFpsProp))
-                                fpsStr = avgFpsProp.GetString() ?? "";
+                            // Parse r_frame_rate first; fall back to avg_frame_rate when r_frame_rate is empty or "0/0"
+                            double fps = stream.TryGetProperty("r_frame_rate", out var rFpsProp)
+                                ? ParseFraction(rFpsProp.GetString() ?? "")
+                                : 0;
+                            if (fps <= 0 && stream.TryGetProperty("avg_frame_rate", out var avgFpsProp))
+                                fps = ParseFraction(avgFpsProp.GetString() ?? "");
 
-                            videoInfo.Fps = ParseFraction(fpsStr);
+                            videoInfo.Fps = fps;
 
-                            // If format duration was missing, check stream duration
                             if (videoInfo.Duration == TimeSpan.Zero && stream.TryGetProperty("duration", out var streamDurProp))
                             {
                                 if (double.TryParse(streamDurProp.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out double sDurSec))
@@ -114,24 +114,38 @@ namespace FFmpegVideoCompressor.Services
                             if (stream.TryGetProperty("codec_name", out var aCodecProp))
                                 videoInfo.AudioCodec = aCodecProp.GetString() ?? "Unknown";
 
-                            if (stream.TryGetProperty("sample_rate", out var sampleProp))
-                            {
-                                if (int.TryParse(sampleProp.GetString(), out int sr))
-                                    videoInfo.AudioSampleRate = sr;
-                            }
-
-                            if (stream.TryGetProperty("channels", out var chanProp))
-                                videoInfo.AudioChannels = chanProp.GetInt32();
+                            videoInfo.AudioSampleRate = TryGetInt(stream, "sample_rate");
+                            videoInfo.AudioChannels = TryGetInt(stream, "channels");
                         }
                     }
                 }
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[FFprobeService] JSON parsing error: {ex.Message}");
+                LoggerService.Instance.Error($"FFprobe JSON parsing error for '{filePath}'.", ex);
             }
 
             return videoInfo;
+        }
+
+        private static bool IsAttachedPicture(JsonElement stream)
+        {
+            return stream.TryGetProperty("disposition", out var disp) &&
+                   disp.TryGetProperty("attached_pic", out var pic) &&
+                   TryGetInt(disp, "attached_pic") == 1;
+        }
+
+        private static int TryGetInt(JsonElement element, string propertyName)
+        {
+            if (!element.TryGetProperty(propertyName, out var prop)) return 0;
+
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out int num))
+                return num;
+
+            if (prop.ValueKind == JsonValueKind.String && int.TryParse(prop.GetString(), out int parsed))
+                return parsed;
+
+            return 0;
         }
 
         private static double ParseFraction(string fraction)

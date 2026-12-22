@@ -25,6 +25,8 @@ namespace FFmpegVideoCompressor.Helpers
             var result = new ProcessResult();
             var stdout = new StringBuilder();
             var stderr = new StringBuilder();
+            var outLock = new object();
+            var errLock = new object();
 
             using var process = new Process();
             process.StartInfo = new ProcessStartInfo
@@ -39,23 +41,31 @@ namespace FFmpegVideoCompressor.Helpers
                 StandardErrorEncoding = Encoding.UTF8
             };
 
-            using var outputWaitHandle = new AutoResetEvent(false);
-            using var errorWaitHandle = new AutoResetEvent(false);
+            var outputDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var errorDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            process.OutputDataReceived += (s, e) =>
+            process.OutputDataReceived += (_, e) =>
             {
                 if (e.Data == null)
-                    outputWaitHandle.Set();
+                {
+                    outputDone.TrySetResult(true);
+                }
                 else
-                    stdout.AppendLine(e.Data);
+                {
+                    lock (outLock) stdout.AppendLine(e.Data);
+                }
             };
 
-            process.ErrorDataReceived += (s, e) =>
+            process.ErrorDataReceived += (_, e) =>
             {
                 if (e.Data == null)
-                    errorWaitHandle.Set();
+                {
+                    errorDone.TrySetResult(true);
+                }
                 else
-                    stderr.AppendLine(e.Data);
+                {
+                    lock (errLock) stderr.AppendLine(e.Data);
+                }
             };
 
             try
@@ -64,20 +74,20 @@ namespace FFmpegVideoCompressor.Helpers
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
 
-                var tcs = new TaskCompletionSource<bool>();
+                var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 using var reg = cancellationToken.Register(() =>
                 {
-                    try { SafeKillProcess(process); } catch { }
-                    tcs.TrySetCanceled();
+                    SafeKillProcess(process);
+                    cancelTcs.TrySetCanceled();
                 });
 
                 var waitForExitTask = Task.Run(() => process.WaitForExit(timeoutMs));
-                var completedTask = await Task.WhenAny(waitForExitTask, tcs.Task);
+                var completedTask = await Task.WhenAny(waitForExitTask, cancelTcs.Task);
 
                 if (completedTask == waitForExitTask && await waitForExitTask)
                 {
-                    outputWaitHandle.WaitOne(2000);
-                    errorWaitHandle.WaitOne(2000);
+                    // Await remaining pipe drains asynchronously without blocking thread-pool threads
+                    await Task.WhenAny(Task.WhenAll(outputDone.Task, errorDone.Task), Task.Delay(2000));
                     result.ExitCode = process.ExitCode;
                 }
                 else
@@ -93,8 +103,8 @@ namespace FFmpegVideoCompressor.Helpers
                 result.StandardError = $"Process execution error: {ex.Message}";
             }
 
-            result.StandardOutput = stdout.ToString();
-            result.StandardError = string.IsNullOrWhiteSpace(result.StandardError) ? stderr.ToString() : result.StandardError;
+            lock (outLock) result.StandardOutput = stdout.ToString();
+            lock (errLock) result.StandardError = string.IsNullOrWhiteSpace(result.StandardError) ? stderr.ToString() : result.StandardError;
             return result;
         }
 

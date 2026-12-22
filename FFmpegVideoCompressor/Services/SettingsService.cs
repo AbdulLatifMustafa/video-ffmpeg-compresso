@@ -4,7 +4,7 @@ using FFmpegVideoCompressor.Models;
 
 namespace FFmpegVideoCompressor.Services
 {
-    public class SettingsService
+    public class SettingsService : ISettingsService
     {
         private readonly DatabaseService _db;
         public AppSettings CurrentSettings { get; private set; }

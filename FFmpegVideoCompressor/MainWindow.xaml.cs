@@ -1,13 +1,17 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using FFmpegVideoCompressor.Data;
 using FFmpegVideoCompressor.Helpers;
@@ -20,35 +24,66 @@ namespace FFmpegVideoCompressor
     public partial class MainWindow : Window
     {
         private readonly DatabaseService _dbService;
-        private readonly SettingsService _settingsService;
-        private readonly FFmpegService _ffmpegService;
-        private readonly QueueManagerService _queueService;
-        private readonly LocalizationService _locService;
+        private readonly ISettingsService _settingsService;
+        private readonly IFFmpegService _ffmpegService;
+        private readonly IQueueManagerService _queueService;
+        private readonly ILocalizationService _locService;
+        private readonly IThemeService _themeService;
+
+        private const int MaxLogChars = 25000;
+        private const int LogFlushBatchLimit = 120;
 
         private VideoInfo? _currentVideoInfo;
         private CancellationTokenSource? _singleCts;
+        private CancellationTokenSource? _probeCts;
         private bool _isSingleCompressing = false;
         private string _lastSuccessfulOutputFile = string.Empty;
+        private string _lastProbedPath = string.Empty;
+        private CompressionResult? _lastResult;
         private bool _suppressPreviewUpdate = false;
+        private RadioButton? _lastActiveNav;
+
+        private readonly ObservableCollection<QueueItem> _queueItems = new();
+        private readonly ConcurrentQueue<string> _pendingLogs = new();
+        private readonly DispatcherTimer _uiFlushTimer;
+        private readonly StringBuilder _logBuilder = new(2048);
+        private bool _queueSummaryDirty;
+        private long _lastSingleProgressTick;
 
         public MainWindow()
         {
             InitializeComponent();
 
             _locService = LocalizationService.Instance;
+            _themeService = ThemeService.Instance;
             _dbService = DatabaseService.Instance;
             _settingsService = new SettingsService(_dbService);
             _ffmpegService = new FFmpegService();
             _queueService = new QueueManagerService(_dbService, _ffmpegService);
 
+            _themeService.ApplyWindowChrome(this);
+
+            // Bind Queue DataGrid once to ObservableCollection (rows update in-place via INotifyPropertyChanged)
+            dgvQueue.ItemsSource = _queueItems;
+
+            // Lightweight UI flush timer to batch console logs & summary counts without freezing the UI thread
+            _uiFlushTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(150)
+            };
+            _uiFlushTimer.Tick += UiFlushTimer_Tick;
+            _uiFlushTimer.Start();
+
             // Hook Queue events
             _queueService.ItemStatusChanged += OnQueueItemStatusChanged;
             _queueService.ItemProgressUpdated += OnQueueItemProgressUpdated;
-            _queueService.QueueStarted += () => Dispatcher.Invoke(() => UpdateQueueButtons(running: true));
-            _queueService.QueueCompleted += () => Dispatcher.Invoke(() => UpdateQueueButtons(running: false));
-            _queueService.LogMessage += (msg) => AppendLog($"[BATCH] {msg}");
+            _queueService.QueueStarted += OnQueueStarted;
+            _queueService.QueueCompleted += OnQueueCompleted;
+            _queueService.LogMessage += OnQueueLogMessage;
 
             _settingsService.SettingsSaved += OnSettingsSaved;
+            _locService.LanguageChanged += OnLanguageChanged;
+            _themeService.ThemeChanged += OnThemeChanged;
 
             Loaded += MainWindow_Loaded;
             Closing += MainWindow_Closing;
@@ -58,19 +93,16 @@ namespace FFmpegVideoCompressor
         {
             // Apply language from settings
             var langStr = _settingsService.CurrentSettings.Language;
-            if (langStr == "Arabic" || langStr == "العربية")
-            {
-                _locService.SetLanguage(AppLanguage.Arabic);
-                lblLanguageButtonText.Text = "🌐 English";
-            }
-            else
-            {
-                _locService.SetLanguage(AppLanguage.English);
-                lblLanguageButtonText.Text = "🌐 العربية";
-            }
+            bool isArabic = string.Equals(langStr, "Arabic", StringComparison.OrdinalIgnoreCase) || langStr == "العربية";
+            _locService.SetLanguage(isArabic ? AppLanguage.Arabic : AppLanguage.English);
 
+            UpdateThemeButtonLabel();
+            UpdateLocalizedHeaders();
             PopulateDropdowns();
             ApplySettingsToUi();
+            UpdateMetadataChips();
+
+            _lastActiveNav = navBtnSingle;
             navBtnSingle.IsChecked = true;
 
             await InitializeFFmpegAsync();
@@ -79,47 +111,298 @@ namespace FFmpegVideoCompressor
             UpdateCommandPreview();
         }
 
-        private void PopulateDropdowns()
+        private void OnLanguageChanged()
         {
+            Dispatcher.Invoke(() =>
+            {
+                UpdateThemeButtonLabel();
+                UpdateSectionTitle();
+                UpdateLocalizedHeaders();
+                PopulateDropdowns(preserveSelection: true);
+                UpdateMetadataChips();
+                RefreshQueueGrid();
+                RefreshHistoryGrid();
+                UpdateCapabilitiesLabels();
+
+                if (_queueService.IsPaused)
+                    lblPauseQueue.Text = _locService.Get("Resume");
+                else
+                    lblPauseQueue.Text = _locService.Get("Pause");
+
+                if (_lastResult != null && borderResults.Visibility == Visibility.Visible)
+                {
+                    lblResultStats.Text = string.Format(
+                        _locService.Get("ResultStatsFormat"),
+                        FileSizeHelper.FormatBytes(_lastResult.InputSizeBytes),
+                        FileSizeHelper.FormatBytes(_lastResult.OutputSizeBytes),
+                        FileSizeHelper.FormatBytes(_lastResult.SavedBytes),
+                        _lastResult.ReductionPercentage);
+                }
+
+                if (_ffmpegService.IsConfigured)
+                {
+                    lblFfmpegStatus.Text = $"{_locService.Get("FfmpegReady")} ({_ffmpegService.Capabilities.FFmpegVersion})";
+                }
+                else
+                {
+                    lblFfmpegStatus.Text = _locService.Get("FfmpegNotFound");
+                }
+
+                if (!_isSingleCompressing && _lastResult == null)
+                {
+                    lblProgressMetrics.Text = _locService.Get("ReadyToCompress");
+                }
+            });
+        }
+
+        private void OnThemeChanged()
+        {
+            Dispatcher.Invoke(() =>
+            {
+                UpdateThemeButtonLabel();
+                UpdateFfmpegStatusDot();
+            });
+        }
+
+        private void UpdateThemeButtonLabel()
+        {
+            if (lblThemeButtonText == null) return;
+            lblThemeButtonText.Text = _themeService.CurrentMode switch
+            {
+                AppThemeMode.Dark => _locService.Get("ThemeDark"),
+                AppThemeMode.Light => _locService.Get("ThemeLight"),
+                _ => _locService.Get("ThemeSystem")
+            };
+        }
+
+        private void UpdateLocalizedHeaders()
+        {
+            if (colQId == null) return;
+
+            colQId.Header = _locService.Get("ColId");
+            colQFileName.Header = _locService.Get("FileName");
+            colQInputSize.Header = _locService.Get("InputSize");
+            colQSettings.Header = _locService.Get("Summary");
+            colQStatus.Header = _locService.Get("Status");
+            colQProgress.Header = _locService.Get("Progress");
+            colQSpeed.Header = _locService.Get("Speed");
+            colQOutput.Header = _locService.Get("OutputPath");
+
+            colHDate.Header = _locService.Get("Date");
+            colHFileName.Header = _locService.Get("FileName");
+            colHInputSize.Header = _locService.Get("InputSize");
+            colHOutputSize.Header = _locService.Get("OutputSize");
+            colHSaved.Header = _locService.Get("SavedSize");
+            colHReduction.Header = _locService.Get("Reduction");
+            colHDuration.Header = _locService.Get("Duration");
+            colHStatus.Header = _locService.Get("Status");
+            colHSettings.Header = _locService.Get("Summary");
+        }
+
+        private void PopulateDropdowns(bool preserveSelection = false)
+        {
+            string? prevVideoCodec = preserveSelection ? GetComboValue(cmbVideoCodec) : null;
+            string? prevHw = preserveSelection ? GetComboValue(cmbHwAccel) : null;
+            string? prevPreset = preserveSelection ? GetComboValue(cmbPreset) : null;
+            string? prevTune = preserveSelection ? GetComboValue(cmbTune) : null;
+            string? prevPixFmt = preserveSelection ? GetComboValue(cmbPixFmt) : null;
+            string? prevRes = preserveSelection ? GetComboValue(cmbResolution) : null;
+            string? prevScale = preserveSelection ? GetComboValue(cmbScaleMode) : null;
+            string? prevFps = preserveSelection ? GetComboValue(cmbFps) : null;
+            string? prevAudioCodec = preserveSelection ? GetComboValue(cmbAudioCodec) : null;
+            string? prevAudioBr = preserveSelection ? GetComboValue(cmbAudioBitrate) : null;
+            string? prevSampleRate = preserveSelection ? GetComboValue(cmbAudioSampleRate) : null;
+            string? prevContainer = preserveSelection ? GetComboValue(cmbContainer) : null;
+
             _suppressPreviewUpdate = true;
 
-            cmbHwAccel.ItemsSource = new[] { "CPU", "NVIDIA NVENC", "Intel QSV", "AMD AMF", "Auto" };
-            cmbPreset.ItemsSource = new[] { "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo" };
-            cmbTune.ItemsSource = new[] { "None", "film", "animation", "grain", "stillimage", "fastdecode", "zerolatency" };
+            cmbVideoCodec.ItemsSource = BuildVideoCodecOptions(null);
+
+            cmbHwAccel.ItemsSource = new[]
+            {
+                new ComboOption("CPU", _locService.Get("OptHwCpu")),
+                new ComboOption("NVIDIA NVENC", "NVIDIA (NVENC)"),
+                new ComboOption("Intel QSV", "Intel (QSV)"),
+                new ComboOption("AMD AMF", "AMD (AMF)"),
+                new ComboOption("Auto", _locService.Get("OptHwAuto"))
+            };
+
+            cmbPreset.ItemsSource = new[]
+            {
+                new ComboOption("ultrafast", _locService.Get("OptSpeedUltraFast")),
+                new ComboOption("superfast", _locService.Get("OptSpeedSuperFast")),
+                new ComboOption("veryfast", _locService.Get("OptSpeedVeryFast")),
+                new ComboOption("faster", _locService.Get("OptSpeedFaster")),
+                new ComboOption("fast", _locService.Get("OptSpeedFast")),
+                new ComboOption("medium", _locService.Get("OptSpeedMedium")),
+                new ComboOption("slow", _locService.Get("OptSpeedSlow")),
+                new ComboOption("slower", _locService.Get("OptSpeedSlower")),
+                new ComboOption("veryslow", _locService.Get("OptSpeedVerySlow")),
+                new ComboOption("placebo", _locService.Get("OptSpeedPlacebo"))
+            };
+
+            cmbTune.ItemsSource = new[]
+            {
+                new ComboOption("None", _locService.Get("OptNone")),
+                new ComboOption("film", _locService.Get("OptTuneFilm")),
+                new ComboOption("animation", _locService.Get("OptTuneAnim")),
+                new ComboOption("grain", _locService.Get("OptTuneGrain")),
+                new ComboOption("stillimage", _locService.Get("OptTuneStill")),
+                new ComboOption("fastdecode", _locService.Get("OptTuneFastDecode")),
+                new ComboOption("zerolatency", _locService.Get("OptTuneZeroLatency"))
+            };
+
+            cmbPixFmt.ItemsSource = new[]
+            {
+                new ComboOption("yuv420p", "yuv420p (" + _locService.Get("OptNone") + ")"),
+                new ComboOption("yuv422p", "yuv422p"),
+                new ComboOption("yuv444p", "yuv444p"),
+                new ComboOption("yuv420p10le", "yuv420p10le (10-bit)"),
+                new ComboOption("Auto", _locService.Get("OptHwAuto"))
+            };
+
             cmbResolution.ItemsSource = new[]
             {
-                "Original",
-                "1080x1920 (YouTube Shorts / 9:16)",
-                "720x1280 (Shorts 720p / 9:16)",
-                "2160x3840 (Shorts 4K / 9:16)",
-                "1920x1080 (YouTube 1080p / 16:9)",
-                "1280x720 (YouTube 720p / 16:9)",
-                "2560x1440 (YouTube 2K / 16:9)",
-                "3840x2160 (YouTube 4K / 16:9)",
-                "854x480 (480p SD / 16:9)",
-                "640x360 (360p SD / 16:9)",
-                "1080x1080 (Square 1:1 / Instagram)",
-                "720x720 (Square 1:1)"
+                new ComboOption("Original", _locService.Get("OptOriginal")),
+                new ComboOption("1080x1920", _locService.Get("OptRes1080pShort")),
+                new ComboOption("720x1280", _locService.Get("OptRes720pShort")),
+                new ComboOption("2160x3840", _locService.Get("OptRes4kShort")),
+                new ComboOption("1920x1080", _locService.Get("OptRes1080p")),
+                new ComboOption("1280x720", _locService.Get("OptRes720p")),
+                new ComboOption("2560x1440", _locService.Get("OptRes1440p")),
+                new ComboOption("3840x2160", _locService.Get("OptRes4k")),
+                new ComboOption("854x480", _locService.Get("OptRes480p")),
+                new ComboOption("640x360", _locService.Get("OptRes360p")),
+                new ComboOption("1080x1080", _locService.Get("OptRes1080Sq")),
+                new ComboOption("720x720", _locService.Get("OptRes720Sq"))
             };
 
             cmbScaleMode.ItemsSource = new[]
             {
-                "Full Screen (Crop to Fill - ملء الشاشة 9:16)",
-                "Full Screen - Left Focus (التركيز على اليسار)",
-                "Full Screen - Right Focus (التركيز على اليمين)",
-                "Blurred Background (خلفية ضبابية)",
-                "Fit (Letterbox/Pillarbox - أشرطة سوداء)",
-                "Stretch (تمديد مباشر)"
+                new ComboOption("Full Screen (Crop to Fill)", _locService.Get("OptScaleCrop")),
+                new ComboOption("Full Screen - Left Focus", _locService.Get("OptScaleLeft")),
+                new ComboOption("Full Screen - Right Focus", _locService.Get("OptScaleRight")),
+                new ComboOption("Blurred Background", _locService.Get("OptScaleBlur")),
+                new ComboOption("Fit (Letterbox/Pillarbox)", _locService.Get("OptScaleFit")),
+                new ComboOption("Stretch", _locService.Get("OptScaleStretch"))
             };
 
-            cmbFps.ItemsSource = new[] { "Original", "24", "25", "30", "50", "60" };
+            cmbFps.ItemsSource = new[]
+            {
+                new ComboOption("Original", _locService.Get("OptOriginal")),
+                new ComboOption("24", "24"),
+                new ComboOption("25", "25"),
+                new ComboOption("30", "30"),
+                new ComboOption("50", "50"),
+                new ComboOption("60", "60")
+            };
 
-            cmbAudioCodec.ItemsSource = new[] { "AAC", "MP3", "Opus", "Vorbis", "Copy", "Disable Audio" };
-            cmbAudioBitrate.ItemsSource = new[] { "64k", "96k", "128k", "160k", "192k", "256k", "320k" };
-            cmbAudioSampleRate.ItemsSource = new[] { "Original", "44100", "48000", "96000" };
-            cmbContainer.ItemsSource = new[] { "MP4", "MKV", "WebM", "MOV", "AVI" };
+            cmbAudioCodec.ItemsSource = new[]
+            {
+                new ComboOption("AAC", "AAC (" + _locService.Get("OptNone") + ")"),
+                new ComboOption("MP3", "MP3"),
+                new ComboOption("Opus", "Opus"),
+                new ComboOption("Vorbis", "Vorbis"),
+                new ComboOption("Copy", _locService.Get("OptAudioCopy")),
+                new ComboOption("Disable Audio", _locService.Get("OptAudioDisable"))
+            };
+
+            cmbAudioBitrate.ItemsSource = new[]
+            {
+                new ComboOption("64k", _locService.Get("OptAudioBr64")),
+                new ComboOption("96k", _locService.Get("OptAudioBr96")),
+                new ComboOption("128k", _locService.Get("OptAudioBr128")),
+                new ComboOption("160k", _locService.Get("OptAudioBr160")),
+                new ComboOption("192k", _locService.Get("OptAudioBr192")),
+                new ComboOption("256k", _locService.Get("OptAudioBr256")),
+                new ComboOption("320k", _locService.Get("OptAudioBr320"))
+            };
+
+            cmbAudioSampleRate.ItemsSource = new[]
+            {
+                new ComboOption("Original", _locService.Get("OptOriginal")),
+                new ComboOption("44100", "44100 Hz"),
+                new ComboOption("48000", "48000 Hz"),
+                new ComboOption("96000", "96000 Hz")
+            };
+
+            cmbContainer.ItemsSource = new[]
+            {
+                new ComboOption("MP4", "MP4"),
+                new ComboOption("MKV", "MKV"),
+                new ComboOption("WebM", "WebM"),
+                new ComboOption("MOV", "MOV"),
+                new ComboOption("AVI", "AVI")
+            };
+
+            if (preserveSelection)
+            {
+                SetComboValue(cmbVideoCodec, prevVideoCodec, "libx264");
+                SetComboValue(cmbHwAccel, prevHw, "CPU");
+                SetComboValue(cmbPreset, prevPreset, "slow");
+                SetComboValue(cmbTune, prevTune, "None");
+                SetComboValue(cmbPixFmt, prevPixFmt, "yuv420p");
+                SetComboValue(cmbResolution, prevRes, "Original");
+                SetComboValue(cmbScaleMode, prevScale, "Fit (Letterbox/Pillarbox)");
+                SetComboValue(cmbFps, prevFps, "Original");
+                SetComboValue(cmbAudioCodec, prevAudioCodec, "AAC");
+                SetComboValue(cmbAudioBitrate, prevAudioBr, "160k");
+                SetComboValue(cmbAudioSampleRate, prevSampleRate, "Original");
+                SetComboValue(cmbContainer, prevContainer, "MP4");
+            }
 
             _suppressPreviewUpdate = false;
+        }
+
+        private List<ComboOption> BuildVideoCodecOptions(FFmpegCapabilities? caps)
+        {
+            var options = new List<ComboOption>
+            {
+                new("libx264", _locService.Get("OptCodecH264")),
+                new("libx265", _locService.Get("OptCodecH265")),
+                new("libvpx-vp9", _locService.Get("OptCodecVp9")),
+                new("libaom-av1", _locService.Get("OptCodecAv1")),
+                new("mpeg4", _locService.Get("OptCodecMpeg4"))
+            };
+
+            if (caps != null)
+            {
+                if (caps.HasNvencH264) options.Add(new("h264_nvenc", "NVIDIA H.264 (NVENC)"));
+                if (caps.HasNvencHevc) options.Add(new("hevc_nvenc", "NVIDIA H.265 (NVENC)"));
+                if (caps.HasNvencAv1) options.Add(new("av1_nvenc", "NVIDIA AV1 (NVENC)"));
+                if (caps.HasQsvH264) options.Add(new("h264_qsv", "Intel H.264 (QSV)"));
+                if (caps.HasQsvHevc) options.Add(new("hevc_qsv", "Intel H.265 (QSV)"));
+                if (caps.HasAmfH264) options.Add(new("h264_amf", "AMD H.264 (AMF)"));
+                if (caps.HasAmfHevc) options.Add(new("hevc_amf", "AMD H.265 (AMF)"));
+            }
+
+            return options;
+        }
+
+        private static string GetComboValue(ComboBox? cb)
+        {
+            if (cb?.SelectedItem is ComboOption opt) return opt.Value;
+            return cb?.SelectedItem?.ToString() ?? string.Empty;
+        }
+
+        private static void SetComboValue(ComboBox cb, string? value, string defaultValue)
+        {
+            if (cb == null) return;
+            string val = string.IsNullOrWhiteSpace(value) ? defaultValue : value;
+
+            foreach (var item in cb.Items)
+            {
+                string itemVal = item is ComboOption opt ? opt.Value : (item?.ToString() ?? string.Empty);
+                if (itemVal.Equals(val, StringComparison.OrdinalIgnoreCase) ||
+                    itemVal.StartsWith(val, StringComparison.OrdinalIgnoreCase) ||
+                    val.StartsWith(itemVal, StringComparison.OrdinalIgnoreCase))
+                {
+                    cb.SelectedItem = item;
+                    return;
+                }
+            }
+
+            if (cb.SelectedIndex < 0 && cb.Items.Count > 0) cb.SelectedIndex = 0;
         }
 
         #region Navigation
@@ -130,70 +413,61 @@ namespace FFmpegVideoCompressor
 
             if (navBtnSingle.IsChecked == true)
             {
-                viewSingle.Visibility = Visibility.Visible;
-                viewQueue.Visibility = Visibility.Collapsed;
-                viewHistory.Visibility = Visibility.Collapsed;
-                viewCaps.Visibility = Visibility.Collapsed;
-                lblSectionTitle.Text = _locService.Get("SectionSingle");
+                _lastActiveNav = navBtnSingle;
+                ShowView(viewSingle, "SectionSingle");
             }
             else if (navBtnQueue.IsChecked == true)
             {
-                viewSingle.Visibility = Visibility.Collapsed;
-                viewQueue.Visibility = Visibility.Visible;
-                viewHistory.Visibility = Visibility.Collapsed;
-                viewCaps.Visibility = Visibility.Collapsed;
-                lblSectionTitle.Text = _locService.Get("SectionQueue");
+                _lastActiveNav = navBtnQueue;
+                ShowView(viewQueue, "SectionQueue");
                 RefreshQueueGrid();
             }
             else if (navBtnHistory.IsChecked == true)
             {
-                viewSingle.Visibility = Visibility.Collapsed;
-                viewQueue.Visibility = Visibility.Collapsed;
-                viewHistory.Visibility = Visibility.Visible;
-                viewCaps.Visibility = Visibility.Collapsed;
-                lblSectionTitle.Text = _locService.Get("SectionHistory");
+                _lastActiveNav = navBtnHistory;
+                ShowView(viewHistory, "SectionHistory");
                 RefreshHistoryGrid();
             }
             else if (navBtnCaps.IsChecked == true)
             {
-                viewSingle.Visibility = Visibility.Collapsed;
-                viewQueue.Visibility = Visibility.Collapsed;
-                viewHistory.Visibility = Visibility.Collapsed;
-                viewCaps.Visibility = Visibility.Visible;
-                lblSectionTitle.Text = _locService.Get("SectionCaps");
+                _lastActiveNav = navBtnCaps;
+                ShowView(viewCaps, "SectionCaps");
+                UpdateCapabilitiesLabels();
             }
             else if (navBtnSettings.IsChecked == true)
             {
-                // Open modal settings window
-                var dlg = new SettingsWindow(_settingsService, _ffmpegService, _dbService)
-                {
-                    Owner = this
-                };
-                if (dlg.ShowDialog() == true)
-                {
-                    ApplySettingsToUi();
-                    InitializeFFmpegAsync().ConfigureAwait(false);
-                }
-
-                // Return back to single tab
-                navBtnSingle.IsChecked = true;
+                OpenSettingsDialog();
+                (_lastActiveNav ?? navBtnSingle).IsChecked = true;
             }
         }
 
-        #endregion
-
-        #region Language & Header
-
-        private void btnLanguageToggle_Click(object sender, RoutedEventArgs e)
+        private void OpenSettingsDialog()
         {
-            var nextLang = _locService.CurrentLanguage == AppLanguage.Arabic 
-                ? AppLanguage.English 
-                : AppLanguage.Arabic;
+            var dlg = new SettingsWindow(_settingsService, _ffmpegService, _dbService)
+            {
+                Owner = this
+            };
 
-            _locService.SetLanguage(nextLang);
-            lblLanguageButtonText.Text = nextLang == AppLanguage.Arabic ? "🌐 English" : "🌐 العربية";
+            if (dlg.ShowDialog() == true)
+            {
+                ApplySettingsToUi();
+                UpdateThemeButtonLabel();
+                _hasShownMissingDialog = false;
+                InitializeFFmpegAsync(showDialogOnFailure: true).ConfigureAwait(false);
+            }
+        }
 
-            // Update active section title
+        private void ShowView(UIElement target, string titleKey)
+        {
+            viewSingle.Visibility = ReferenceEquals(target, viewSingle) ? Visibility.Visible : Visibility.Collapsed;
+            viewQueue.Visibility = ReferenceEquals(target, viewQueue) ? Visibility.Visible : Visibility.Collapsed;
+            viewHistory.Visibility = ReferenceEquals(target, viewHistory) ? Visibility.Visible : Visibility.Collapsed;
+            viewCaps.Visibility = ReferenceEquals(target, viewCaps) ? Visibility.Visible : Visibility.Collapsed;
+            lblSectionTitle.Text = _locService.Get(titleKey);
+        }
+
+        private void UpdateSectionTitle()
+        {
             if (navBtnQueue.IsChecked == true)
                 lblSectionTitle.Text = _locService.Get("SectionQueue");
             else if (navBtnHistory.IsChecked == true)
@@ -202,13 +476,39 @@ namespace FFmpegVideoCompressor
                 lblSectionTitle.Text = _locService.Get("SectionCaps");
             else
                 lblSectionTitle.Text = _locService.Get("SectionSingle");
+        }
 
-            // Save to settings
+        #endregion
+
+        #region Theme, Language & Header
+
+        private void btnThemeToggle_Click(object sender, RoutedEventArgs e)
+        {
+            var nextMode = _themeService.CurrentMode switch
+            {
+                AppThemeMode.System => AppThemeMode.Light,
+                AppThemeMode.Light => AppThemeMode.Dark,
+                _ => AppThemeMode.System
+            };
+
+            _themeService.ApplyTheme(nextMode);
+
+            var s = _settingsService.CurrentSettings;
+            s.Theme = nextMode.ToString();
+            _settingsService.SaveSettings(s);
+        }
+
+        private void btnLanguageToggle_Click(object sender, RoutedEventArgs e)
+        {
+            var nextLang = _locService.CurrentLanguage == AppLanguage.Arabic
+                ? AppLanguage.English
+                : AppLanguage.Arabic;
+
+            _locService.SetLanguage(nextLang);
+
             var s = _settingsService.CurrentSettings;
             s.Language = nextLang.ToString();
             _settingsService.SaveSettings(s);
-
-            UpdateMetadataChips();
         }
 
         private void btnOpenOutputFolder_Click(object sender, RoutedEventArgs e)
@@ -225,7 +525,7 @@ namespace FFmpegVideoCompressor
             }
             else
             {
-                MessageBox.Show(this, "Output folder does not exist yet.", "Folder Missing", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, _locService.Get("DlgFolderMissingMsg"), _locService.Get("DlgFolderMissingTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
 
@@ -233,18 +533,21 @@ namespace FFmpegVideoCompressor
 
         #region FFmpeg Detection & Initialization
 
-        private async Task InitializeFFmpegAsync()
+        private bool _hasShownMissingDialog = false;
+
+        private async Task InitializeFFmpegAsync(bool showDialogOnFailure = true)
         {
             lblFfmpegStatus.Text = _locService.Get("FfmpegDetecting");
-            dotFfmpegStatus.Fill = (SolidColorBrush)FindResource("BrushWarning");
+            dotFfmpegStatus.Fill = (Brush)FindResource("BrushWarning");
 
             var settings = _settingsService.CurrentSettings;
             bool ready = await _ffmpegService.InitializeAsync(settings.FFmpegPath, settings.FFprobePath);
 
             if (ready)
             {
+                _hasShownMissingDialog = false;
                 lblFfmpegStatus.Text = $"{_locService.Get("FfmpegReady")} ({_ffmpegService.Capabilities.FFmpegVersion})";
-                dotFfmpegStatus.Fill = (SolidColorBrush)FindResource("BrushSuccess");
+                dotFfmpegStatus.Fill = (Brush)FindResource("BrushSuccess");
                 btnStart.IsEnabled = true;
 
                 PopulateDynamicCapabilities();
@@ -252,11 +555,41 @@ namespace FFmpegVideoCompressor
             else
             {
                 lblFfmpegStatus.Text = _locService.Get("FfmpegNotFound");
-                dotFfmpegStatus.Fill = (SolidColorBrush)FindResource("BrushDanger");
+                dotFfmpegStatus.Fill = (Brush)FindResource("BrushDanger");
                 btnStart.IsEnabled = false;
 
-                AppendLog("[WARN] FFmpeg was not detected automatically. Please open Settings and set the FFmpeg path or place ffmpeg.exe in the application folder.");
+                UpdateCapabilitiesLabels();
+
+                if (_ffmpegService.MissingDependencies.Count > 0)
+                {
+                    AppendLog($"[ERROR] Missing engine files: {string.Join(", ", _ffmpegService.MissingDependencies)}");
+
+                    if (showDialogOnFailure && !_hasShownMissingDialog && IsLoaded)
+                    {
+                        _hasShownMissingDialog = true;
+                        var dlg = new MissingFilesDialog(_ffmpegService.FFmpegPath, _ffmpegService.MissingDependencies)
+                        {
+                            Owner = this
+                        };
+                        dlg.ShowDialog();
+
+                        if (dlg.OpenSettingsRequested)
+                        {
+                            OpenSettingsDialog();
+                        }
+                    }
+                }
+                else
+                {
+                    AppendLog("[WARN] FFmpeg was not detected automatically. Open Settings to configure ffmpeg.exe.");
+                }
             }
+        }
+
+        private void UpdateFfmpegStatusDot()
+        {
+            if (dotFfmpegStatus == null) return;
+            dotFfmpegStatus.Fill = (Brush)FindResource(_ffmpegService.IsConfigured ? "BrushSuccess" : "BrushDanger");
         }
 
         private void PopulateDynamicCapabilities()
@@ -265,32 +598,33 @@ namespace FFmpegVideoCompressor
 
             _suppressPreviewUpdate = true;
 
-            string prevCodec = cmbVideoCodec.SelectedItem?.ToString() ?? _settingsService.CurrentSettings.DefaultVideoCodec;
-            
-            var videoCodecs = new List<string> { "libx264", "libx265", "libvpx-vp9", "libaom-av1", "mpeg4" };
-            if (caps.HasNvencH264) videoCodecs.Add("h264_nvenc");
-            if (caps.HasNvencHevc) videoCodecs.Add("hevc_nvenc");
-            if (caps.HasNvencAv1) videoCodecs.Add("av1_nvenc");
-            if (caps.HasQsvH264) videoCodecs.Add("h264_qsv");
-            if (caps.HasQsvHevc) videoCodecs.Add("hevc_qsv");
-            if (caps.HasAmfH264) videoCodecs.Add("h264_amf");
-            if (caps.HasAmfHevc) videoCodecs.Add("hevc_amf");
+            string prevCodec = GetComboValue(cmbVideoCodec);
+            if (string.IsNullOrWhiteSpace(prevCodec))
+                prevCodec = _settingsService.CurrentSettings.DefaultVideoCodec;
 
+            var videoCodecs = BuildVideoCodecOptions(caps);
             cmbVideoCodec.ItemsSource = videoCodecs;
-            cmbVideoCodec.SelectedItem = videoCodecs.Contains(prevCodec) ? prevCodec : videoCodecs.FirstOrDefault();
+            SetComboValue(cmbVideoCodec, prevCodec, "libx264");
 
-            // Capabilities Tab text
-            lblCapsFfmpegPath.Text = $"FFmpeg: {_ffmpegService.FFmpegPath} | FFprobe: {_ffmpegService.FFprobePath}";
-            lblCapsVersion.Text = $"Version: {caps.FFmpegVersion}";
-            lblCapsDb.Text = $"Database: {_dbService.DatabasePath}";
+            UpdateCapabilitiesLabels();
 
             txtCapsVideo.Text = string.Join(Environment.NewLine, caps.VideoEncoders.OrderBy(x => x));
             txtCapsAudio.Text = string.Join(Environment.NewLine, caps.AudioEncoders.OrderBy(x => x));
-            txtCapsHw.Text = caps.HardwareAccelerators.Count > 0 
-                ? string.Join(Environment.NewLine, caps.HardwareAccelerators.OrderBy(x => x)) 
-                : "No hardware accelerators reported by ffmpeg -hwaccels";
+            txtCapsHw.Text = caps.HardwareAccelerators.Count > 0
+                ? string.Join(Environment.NewLine, caps.HardwareAccelerators.OrderBy(x => x))
+                : _locService.Get("NoHwAccels");
 
             _suppressPreviewUpdate = false;
+        }
+
+        private void UpdateCapabilitiesLabels()
+        {
+            if (lblCapsFfmpegPath == null) return;
+            var caps = _ffmpegService.Capabilities;
+            lblCapsFfmpegPath.Text = $"FFmpeg: {_ffmpegService.FFmpegPath}  |  FFprobe: {_ffmpegService.FFprobePath}";
+            lblCapsVersion.Text = $"{_locService.Get("VersionLabel")}: {caps.FFmpegVersion}";
+            lblCapsDb.Text = $"{_locService.Get("DatabaseLabel")}: {_dbService.DatabasePath}";
+            lblCapsLogs.Text = $"{_locService.Get("LogsFolderLabel")}: {LoggerService.Instance.LogsDirectory}";
         }
 
         private void ApplySettingsToUi()
@@ -301,11 +635,12 @@ namespace FFmpegVideoCompressor
 
             if (string.IsNullOrWhiteSpace(txtOutputFolder.Text))
             {
-                txtOutputFolder.Text = !string.IsNullOrWhiteSpace(s.DefaultOutputFolder) 
-                    ? s.DefaultOutputFolder 
+                txtOutputFolder.Text = !string.IsNullOrWhiteSpace(s.DefaultOutputFolder)
+                    ? s.DefaultOutputFolder
                     : Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
             }
 
+            SetComboValue(cmbVideoCodec, s.DefaultVideoCodec, "libx264");
             SetComboValue(cmbHwAccel, s.DefaultHwAccel, "CPU");
             sliderCrf.Value = Math.Max(0, Math.Min(51, s.DefaultCrf));
             SetComboValue(cmbPreset, s.DefaultPreset, "slow");
@@ -325,40 +660,13 @@ namespace FFmpegVideoCompressor
             _suppressPreviewUpdate = false;
         }
 
-        private static void SetComboValue(ComboBox cb, string? value, string defaultValue)
-        {
-            if (cb == null) return;
-            string val = string.IsNullOrWhiteSpace(value) ? defaultValue : value;
-
-            foreach (var item in cb.Items)
-            {
-                string? itemStr = item?.ToString();
-                if (itemStr != null && (itemStr.Equals(val, StringComparison.OrdinalIgnoreCase) || 
-                                        itemStr.StartsWith(val, StringComparison.OrdinalIgnoreCase) ||
-                                        val.StartsWith(itemStr, StringComparison.OrdinalIgnoreCase)))
-                {
-                    cb.SelectedItem = item;
-                    return;
-                }
-            }
-
-            if (cb.SelectedIndex < 0 && cb.Items.Count > 0) cb.SelectedIndex = 0;
-        }
-
         #endregion
 
         #region Drag & Drop & Input Probing
 
         private void Window_DragEnter(object sender, DragEventArgs e)
         {
-            if (e.Data.GetDataPresent(DataFormats.FileDrop))
-            {
-                e.Effects = DragDropEffects.Copy;
-            }
-            else
-            {
-                e.Effects = DragDropEffects.None;
-            }
+            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
         }
 
         private void Window_Drop(object sender, DragEventArgs e)
@@ -374,7 +682,7 @@ namespace FFmpegVideoCompressor
                 {
                     foreach (var file in files)
                     {
-                        if (IsVideoFile(file))
+                        if (MediaFileHelper.IsVideoFile(file))
                         {
                             var settings = BuildCurrentSettings();
                             _queueService.AddItem(file, settings);
@@ -390,8 +698,8 @@ namespace FFmpegVideoCompressor
         {
             var ofd = new OpenFileDialog
             {
-                Title = "Select Video File",
-                Filter = "Video Files (*.mp4;*.mkv;*.mov;*.avi;*.webm;*.flv;*.ts;*.m4v)|*.mp4;*.mkv;*.mov;*.avi;*.webm;*.flv;*.ts;*.m4v|All Files (*.*)|*.*",
+                Title = _locService.Get("DlgSelectVideoTitle"),
+                Filter = MediaFileHelper.VideoFileFilter,
                 CheckFileExists = true
             };
 
@@ -404,16 +712,40 @@ namespace FFmpegVideoCompressor
         private async void txtInputPath_TextChanged(object sender, TextChangedEventArgs e)
         {
             string path = txtInputPath.Text.Trim();
-            if (File.Exists(path))
-            {
-                SuggestOutputNames(path);
-                await AnalyzeInputVideoAsync(path);
-            }
-            else
-            {
-                ClearMetadataDisplay();
-            }
             UpdateCommandPreview();
+
+            _probeCts?.Cancel();
+            _probeCts?.Dispose();
+            _probeCts = null;
+
+            if (!File.Exists(path))
+            {
+                _lastProbedPath = string.Empty;
+                ClearMetadataDisplay();
+                return;
+            }
+
+            if (string.Equals(path, _lastProbedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            var cts = new CancellationTokenSource();
+            _probeCts = cts;
+
+            try
+            {
+                // Debounce rapid typing/pasting so ffprobe is not launched repeatedly
+                await Task.Delay(250, cts.Token);
+                if (cts.IsCancellationRequested) return;
+
+                SuggestOutputNames(path);
+                await AnalyzeInputVideoAsync(path, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // Superseded by newer input path
+            }
         }
 
         private async void btnProbe_Click(object sender, RoutedEventArgs e)
@@ -421,33 +753,42 @@ namespace FFmpegVideoCompressor
             string path = txtInputPath.Text.Trim();
             if (File.Exists(path))
             {
+                _lastProbedPath = string.Empty;
                 await AnalyzeInputVideoAsync(path);
             }
             else
             {
-                MessageBox.Show(this, "Please select an existing video file first.", "No File", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(this, _locService.Get("DlgNoFileMsg"), _locService.Get("DlgNoFileTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
-        private async Task AnalyzeInputVideoAsync(string filePath)
+        private async Task AnalyzeInputVideoAsync(string filePath, CancellationToken cancellationToken = default)
         {
             if (!_ffmpegService.IsConfigured || string.IsNullOrWhiteSpace(_ffmpegService.FFprobePath))
             {
-                chipSize.Text = $"Size: {FileSizeHelper.FormatBytes(new FileInfo(filePath).Length)}";
+                chipSize.Text = $"{_locService.Get("MetaSize")}: {FileSizeHelper.FormatBytes(new FileInfo(filePath).Length)}";
                 return;
             }
 
-            chipSize.Text = "Analyzing...";
+            chipSize.Text = _locService.Get("Analyzing");
 
             try
             {
                 var ffprobe = new FFprobeService(_ffmpegService.FFprobePath);
-                _currentVideoInfo = await ffprobe.GetVideoInfoAsync(filePath);
+                var info = await ffprobe.GetVideoInfoAsync(filePath, cancellationToken);
+                if (cancellationToken.IsCancellationRequested) return;
+
+                _currentVideoInfo = info;
+                _lastProbedPath = filePath;
                 UpdateMetadataChips();
+            }
+            catch (OperationCanceledException)
+            {
+                // Probe cancelled
             }
             catch (Exception ex)
             {
-                chipSize.Text = "Error analyzing";
+                chipSize.Text = _locService.Get("AnalyzeError");
                 AppendLog($"[PROBE ERROR] {ex.Message}");
             }
         }
@@ -459,7 +800,7 @@ namespace FFmpegVideoCompressor
                 chipSize.Text = $"{_locService.Get("MetaSize")}: {FileSizeHelper.FormatBytes(_currentVideoInfo.FileSizeBytes)}";
                 chipRes.Text = $"{_locService.Get("MetaRes")}: {_currentVideoInfo.Resolution}";
                 chipDuration.Text = $"{_locService.Get("MetaDuration")}: {_currentVideoInfo.FormattedDuration}";
-                chipFps.Text = $"{_locService.Get("MetaFps")}: {_currentVideoInfo.FormattedFps} fps";
+                chipFps.Text = $"{_locService.Get("MetaFps")}: {_currentVideoInfo.FormattedFps}";
                 chipVideo.Text = $"{_locService.Get("MetaVideo")}: {_currentVideoInfo.VideoCodec}";
                 chipAudio.Text = $"{_locService.Get("MetaAudio")}: {_currentVideoInfo.AudioCodec}";
             }
@@ -472,12 +813,12 @@ namespace FFmpegVideoCompressor
         private void ClearMetadataDisplay()
         {
             _currentVideoInfo = null;
-            chipSize.Text = $"{_locService.Get("MetaSize")}: —";
-            chipRes.Text = $"{_locService.Get("MetaRes")}: —";
-            chipDuration.Text = $"{_locService.Get("MetaDuration")}: —";
-            chipFps.Text = $"{_locService.Get("MetaFps")}: —";
-            chipVideo.Text = $"{_locService.Get("MetaVideo")}: —";
-            chipAudio.Text = $"{_locService.Get("MetaAudio")}: —";
+            chipSize.Text = $"{_locService.Get("MetaSize")}: -";
+            chipRes.Text = $"{_locService.Get("MetaRes")}: -";
+            chipDuration.Text = $"{_locService.Get("MetaDuration")}: -";
+            chipFps.Text = $"{_locService.Get("MetaFps")}: -";
+            chipVideo.Text = $"{_locService.Get("MetaVideo")}: -";
+            chipAudio.Text = $"{_locService.Get("MetaAudio")}: -";
         }
 
         private void SuggestOutputNames(string inputPath)
@@ -489,7 +830,8 @@ namespace FFmpegVideoCompressor
             }
 
             string baseName = Path.GetFileNameWithoutExtension(inputPath);
-            string container = cmbContainer.SelectedItem?.ToString()?.ToLowerInvariant() ?? "mp4";
+            string container = GetComboValue(cmbContainer).ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(container)) container = "mp4";
             txtOutputFileName.Text = $"{baseName}_compressed.{container}";
         }
 
@@ -497,49 +839,27 @@ namespace FFmpegVideoCompressor
 
         #region Setting Changed Handlers & Presets
 
-        private void OnSettingChanged(object sender, RoutedEventArgs e)
-        {
-            UpdateCommandPreview();
-        }
-
-        private void OnSettingChanged(object sender, SelectionChangedEventArgs e)
-        {
-            UpdateCommandPreview();
-        }
-
-        private void OnSettingChanged(object sender, TextChangedEventArgs e)
-        {
-            UpdateCommandPreview();
-        }
-
-        private void sliderCrf_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
-        {
-            UpdateCommandPreview();
-        }
+        private void OnSettingChanged(object sender, RoutedEventArgs e) => UpdateCommandPreview();
+        private void OnSettingChanged(object sender, SelectionChangedEventArgs e) => UpdateCommandPreview();
+        private void OnSettingChanged(object sender, TextChangedEventArgs e) => UpdateCommandPreview();
+        private void sliderCrf_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => UpdateCommandPreview();
 
         private void cmbHwAccel_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            string hw = cmbHwAccel.SelectedItem?.ToString() ?? "CPU";
+            string hw = GetComboValue(cmbHwAccel);
             if (hw == "NVIDIA NVENC")
             {
-                SetComboValue(cmbPreset, "p4", "medium");
+                SetComboValue(cmbPreset, "medium", "medium");
             }
             UpdateCommandPreview();
         }
 
-        private void cmbResolution_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            UpdateCommandPreview();
-        }
-
-        private void cmbFps_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            UpdateCommandPreview();
-        }
+        private void cmbResolution_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateCommandPreview();
+        private void cmbFps_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateCommandPreview();
 
         private void cmbAudioCodec_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            string ac = cmbAudioCodec.SelectedItem?.ToString() ?? "AAC";
+            string ac = GetComboValue(cmbAudioCodec);
             bool isCopyOrDisabled = ac == "Copy" || ac == "Disable Audio";
             if (cmbAudioBitrate != null) cmbAudioBitrate.IsEnabled = !isCopyOrDisabled;
             if (cmbAudioSampleRate != null) cmbAudioSampleRate.IsEnabled = !isCopyOrDisabled;
@@ -548,7 +868,8 @@ namespace FFmpegVideoCompressor
 
         private void cmbContainer_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            string container = cmbContainer.SelectedItem?.ToString()?.ToLowerInvariant() ?? "mp4";
+            string container = GetComboValue(cmbContainer).ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(container)) container = "mp4";
             string currentName = txtOutputFileName?.Text.Trim() ?? "";
             if (!string.IsNullOrWhiteSpace(currentName))
             {
@@ -562,7 +883,7 @@ namespace FFmpegVideoCompressor
         {
             var ofd = new OpenFileDialog
             {
-                Title = "Select Destination Output Folder",
+                Title = _locService.Get("DlgSelectFolderTitle"),
                 CheckFileExists = false,
                 FileName = "Select Folder"
             };
@@ -578,125 +899,32 @@ namespace FFmpegVideoCompressor
             }
         }
 
-        private void btnPresetYt_Click(object sender, RoutedEventArgs e)
+        private void ApplyPreset(CompressionPreset preset)
         {
             _suppressPreviewUpdate = true;
-            SetComboValue(cmbVideoCodec, "libx264", "libx264");
-            SetComboValue(cmbHwAccel, "CPU", "CPU");
-            sliderCrf.Value = 20;
-            SetComboValue(cmbPreset, "medium", "medium");
+            SetComboValue(cmbVideoCodec, preset.VideoCodec, preset.VideoCodec);
+            SetComboValue(cmbHwAccel, preset.HwAccel, preset.HwAccel);
+            sliderCrf.Value = preset.Crf;
+            SetComboValue(cmbPreset, preset.SpeedPreset, preset.SpeedPreset);
             SetComboValue(cmbTune, "None", "None");
-            SetComboValue(cmbResolution, "1920x1080", "1920x1080");
-            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
+            SetComboValue(cmbResolution, preset.Resolution, preset.Resolution);
+            SetComboValue(cmbScaleMode, preset.ScaleMode, preset.ScaleMode);
             SetComboValue(cmbFps, "Original", "Original");
-            SetComboValue(cmbAudioCodec, "AAC", "AAC");
-            SetComboValue(cmbAudioBitrate, "192k", "192k");
-            SetComboValue(cmbContainer, "MP4", "MP4");
-            chkFastStart.IsChecked = true;
+            SetComboValue(cmbAudioCodec, preset.AudioCodec, preset.AudioCodec);
+            SetComboValue(cmbAudioBitrate, preset.AudioBitrate, preset.AudioBitrate);
+            SetComboValue(cmbContainer, preset.ContainerFormat, preset.ContainerFormat);
+            chkFastStart.IsChecked = preset.FastStart;
             _suppressPreviewUpdate = false;
             UpdateCommandPreview();
-            AppendLog("[PRESET] Applied 'YouTube Landscape (1080p / 16:9)' preset.");
+            AppendLog($"[PRESET] Applied '{preset.DisplayLabel}'.");
         }
 
-        private void btnPresetShorts_Click(object sender, RoutedEventArgs e)
-        {
-            _suppressPreviewUpdate = true;
-            SetComboValue(cmbVideoCodec, "libx264", "libx264");
-            SetComboValue(cmbHwAccel, "CPU", "CPU");
-            sliderCrf.Value = 20;
-            SetComboValue(cmbPreset, "medium", "medium");
-            SetComboValue(cmbTune, "None", "None");
-            SetComboValue(cmbResolution, "1080x1920", "1080x1920");
-            SetComboValue(cmbScaleMode, "Full Screen", "Full Screen (Crop to Fill - ملء الشاشة 9:16)");
-            SetComboValue(cmbFps, "Original", "Original");
-            SetComboValue(cmbAudioCodec, "AAC", "AAC");
-            SetComboValue(cmbAudioBitrate, "192k", "192k");
-            SetComboValue(cmbContainer, "MP4", "MP4");
-            chkFastStart.IsChecked = true;
-            _suppressPreviewUpdate = false;
-            UpdateCommandPreview();
-            AppendLog("[PRESET] Applied 'YouTube Shorts (1080x1920 / 9:16 Full Screen)' preset.");
-        }
-
-        private void btnPresetHq_Click(object sender, RoutedEventArgs e)
-        {
-            _suppressPreviewUpdate = true;
-            SetComboValue(cmbVideoCodec, "libx265", "libx265");
-            SetComboValue(cmbHwAccel, "CPU", "CPU");
-            sliderCrf.Value = 18;
-            SetComboValue(cmbPreset, "slow", "slow");
-            SetComboValue(cmbTune, "None", "None");
-            SetComboValue(cmbResolution, "Original", "Original");
-            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
-            SetComboValue(cmbFps, "Original", "Original");
-            SetComboValue(cmbAudioCodec, "AAC", "AAC");
-            SetComboValue(cmbAudioBitrate, "192k", "192k");
-            SetComboValue(cmbContainer, "MP4", "MP4");
-            chkFastStart.IsChecked = true;
-            _suppressPreviewUpdate = false;
-            UpdateCommandPreview();
-            AppendLog("[PRESET] Applied 'High Quality' (H.265 Slow CRF 18) preset.");
-        }
-
-        private void btnPresetSmall_Click(object sender, RoutedEventArgs e)
-        {
-            _suppressPreviewUpdate = true;
-            SetComboValue(cmbVideoCodec, "libx265", "libx265");
-            SetComboValue(cmbHwAccel, "CPU", "CPU");
-            sliderCrf.Value = 26;
-            SetComboValue(cmbPreset, "slow", "slow");
-            SetComboValue(cmbTune, "None", "None");
-            SetComboValue(cmbResolution, "Original", "Original");
-            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
-            SetComboValue(cmbFps, "Original", "Original");
-            SetComboValue(cmbAudioCodec, "AAC", "AAC");
-            SetComboValue(cmbAudioBitrate, "128k", "128k");
-            SetComboValue(cmbContainer, "MP4", "MP4");
-            chkFastStart.IsChecked = true;
-            _suppressPreviewUpdate = false;
-            UpdateCommandPreview();
-            AppendLog("[PRESET] Applied 'Small File' (H.265 CRF 26) preset.");
-        }
-
-        private void btnPresetFast_Click(object sender, RoutedEventArgs e)
-        {
-            _suppressPreviewUpdate = true;
-            SetComboValue(cmbVideoCodec, "libx264", "libx264");
-            SetComboValue(cmbHwAccel, "CPU", "CPU");
-            sliderCrf.Value = 23;
-            SetComboValue(cmbPreset, "fast", "fast");
-            SetComboValue(cmbTune, "None", "None");
-            SetComboValue(cmbResolution, "Original", "Original");
-            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
-            SetComboValue(cmbFps, "Original", "Original");
-            SetComboValue(cmbAudioCodec, "AAC", "AAC");
-            SetComboValue(cmbAudioBitrate, "128k", "128k");
-            SetComboValue(cmbContainer, "MP4", "MP4");
-            chkFastStart.IsChecked = true;
-            _suppressPreviewUpdate = false;
-            UpdateCommandPreview();
-            AppendLog("[PRESET] Applied 'Fast Encode' (H.264 Fast) preset.");
-        }
-
-        private void btnPresetInstagram_Click(object sender, RoutedEventArgs e)
-        {
-            _suppressPreviewUpdate = true;
-            SetComboValue(cmbVideoCodec, "libx264", "libx264");
-            SetComboValue(cmbHwAccel, "CPU", "CPU");
-            sliderCrf.Value = 20;
-            SetComboValue(cmbPreset, "medium", "medium");
-            SetComboValue(cmbTune, "None", "None");
-            SetComboValue(cmbResolution, "1080x1080", "1080x1080");
-            SetComboValue(cmbScaleMode, "Fit (Letterbox/Pillarbox)", "Fit (Letterbox/Pillarbox)");
-            SetComboValue(cmbFps, "Original", "Original");
-            SetComboValue(cmbAudioCodec, "AAC", "AAC");
-            SetComboValue(cmbAudioBitrate, "160k", "160k");
-            SetComboValue(cmbContainer, "MP4", "MP4");
-            chkFastStart.IsChecked = true;
-            _suppressPreviewUpdate = false;
-            UpdateCommandPreview();
-            AppendLog("[PRESET] Applied 'Instagram Square (1080x1080 / 1:1)' preset.");
-        }
+        private void btnPresetYt_Click(object sender, RoutedEventArgs e) => ApplyPreset(CompressionPreset.YouTube1080p);
+        private void btnPresetShorts_Click(object sender, RoutedEventArgs e) => ApplyPreset(CompressionPreset.YouTubeShorts);
+        private void btnPresetHq_Click(object sender, RoutedEventArgs e) => ApplyPreset(CompressionPreset.HighQuality);
+        private void btnPresetSmall_Click(object sender, RoutedEventArgs e) => ApplyPreset(CompressionPreset.SmallFile);
+        private void btnPresetFast_Click(object sender, RoutedEventArgs e) => ApplyPreset(CompressionPreset.FastEncode);
+        private void btnPresetInstagram_Click(object sender, RoutedEventArgs e) => ApplyPreset(CompressionPreset.InstagramSquare);
 
         #endregion
 
@@ -704,27 +932,32 @@ namespace FFmpegVideoCompressor
 
         private CompressionSettings BuildCurrentSettings()
         {
-            var s = new CompressionSettings
+            return new CompressionSettings
             {
-                VideoCodec = cmbVideoCodec.SelectedItem?.ToString() ?? "libx264",
-                HwAccel = cmbHwAccel.SelectedItem?.ToString() ?? "CPU",
+                VideoCodec = GetComboValueOrDefault(cmbVideoCodec, "libx264"),
+                HwAccel = GetComboValueOrDefault(cmbHwAccel, "CPU"),
                 Crf = (int)Math.Round(sliderCrf.Value),
-                Preset = cmbPreset.SelectedItem?.ToString() ?? "slow",
-                Tune = cmbTune.SelectedItem?.ToString() ?? "None",
-                PixelFormat = cmbPixFmt.SelectedItem?.ToString() ?? "yuv420p",
-                Resolution = cmbResolution.SelectedItem?.ToString() ?? "Original",
-                ScaleMode = cmbScaleMode?.SelectedItem?.ToString() ?? "Fit",
-                Fps = cmbFps.SelectedItem?.ToString() ?? "Original",
-                AudioCodec = cmbAudioCodec.SelectedItem?.ToString() ?? "AAC",
-                AudioBitrate = cmbAudioBitrate.SelectedItem?.ToString() ?? "160k",
-                AudioSampleRate = cmbAudioSampleRate.SelectedItem?.ToString() ?? "Original",
-                ContainerFormat = cmbContainer.SelectedItem?.ToString() ?? "MP4",
+                Preset = GetComboValueOrDefault(cmbPreset, "slow"),
+                Tune = GetComboValueOrDefault(cmbTune, "None"),
+                PixelFormat = GetComboValueOrDefault(cmbPixFmt, "yuv420p"),
+                Resolution = GetComboValueOrDefault(cmbResolution, "Original"),
+                ScaleMode = GetComboValueOrDefault(cmbScaleMode, "Fit (Letterbox/Pillarbox)"),
+                Fps = GetComboValueOrDefault(cmbFps, "Original"),
+                AudioCodec = GetComboValueOrDefault(cmbAudioCodec, "AAC"),
+                AudioBitrate = GetComboValueOrDefault(cmbAudioBitrate, "160k"),
+                AudioSampleRate = GetComboValueOrDefault(cmbAudioSampleRate, "Original"),
+                ContainerFormat = GetComboValueOrDefault(cmbContainer, "MP4"),
                 OutputFolder = txtOutputFolder.Text.Trim(),
                 OutputFileName = txtOutputFileName.Text.Trim(),
                 AdditionalArguments = txtAdditionalArgs.Text.Trim(),
                 EnableFastStart = chkFastStart.IsChecked == true
             };
-            return s;
+        }
+
+        private static string GetComboValueOrDefault(ComboBox? cb, string fallback)
+        {
+            string val = GetComboValue(cb);
+            return string.IsNullOrWhiteSpace(val) ? fallback : val;
         }
 
         private void UpdateCommandPreview()
@@ -736,7 +969,6 @@ namespace FFmpegVideoCompressor
                 var settings = BuildCurrentSettings();
                 string input = txtInputPath.Text.Trim();
                 string output = settings.GetFullOutputPath();
-
                 txtCmdPreview.Text = CommandBuilder.BuildPreviewCommand(input, output, settings);
             }
             catch (Exception ex)
@@ -750,7 +982,7 @@ namespace FFmpegVideoCompressor
             if (!string.IsNullOrWhiteSpace(txtCmdPreview.Text))
             {
                 Clipboard.SetText(txtCmdPreview.Text);
-                MessageBox.Show(this, "Command copied to clipboard!", "Copied", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, _locService.Get("DlgCopiedMsg"), _locService.Get("DlgCopiedTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
 
@@ -765,13 +997,13 @@ namespace FFmpegVideoCompressor
             string inputPath = txtInputPath.Text.Trim();
             if (string.IsNullOrWhiteSpace(inputPath) || !File.Exists(inputPath))
             {
-                MessageBox.Show(this, "Please select an existing video file.", "File Required", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(this, _locService.Get("DlgNoFileMsg"), _locService.Get("DlgNoFileTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
             if (!_ffmpegService.IsConfigured)
             {
-                MessageBox.Show(this, "FFmpeg is not configured. Please check Settings.", "FFmpeg Missing", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, _locService.Get("DlgFfmpegMissingMsg"), _locService.Get("DlgFfmpegMissingTitle"), MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
 
@@ -780,13 +1012,13 @@ namespace FFmpegVideoCompressor
 
             if (string.IsNullOrWhiteSpace(outputPath))
             {
-                MessageBox.Show(this, "Please specify an output folder and filename.", "Output Destination Required", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(this, _locService.Get("DlgOutputReqMsg"), _locService.Get("DlgOutputReqTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
             if (string.Equals(Path.GetFullPath(inputPath), Path.GetFullPath(outputPath), StringComparison.OrdinalIgnoreCase))
             {
-                MessageBox.Show(this, "Output file cannot be the same as the input file!", "Path Conflict", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(this, _locService.Get("DlgPathConflictMsg"), _locService.Get("DlgPathConflictTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -796,73 +1028,86 @@ namespace FFmpegVideoCompressor
             }
 
             _isSingleCompressing = true;
+            _lastResult = null;
             btnStart.IsEnabled = false;
             btnCancel.IsEnabled = true;
             btnAddToQueue.IsEnabled = false;
             borderResults.Visibility = Visibility.Collapsed;
             progressBar.Value = 0;
             lblProgressPercentage.Text = "0.0%";
-            lblProgressMetrics.Text = "Starting compression...";
+            lblProgressMetrics.Text = _locService.Get("StartingCompression");
 
+            _lastSingleProgressTick = 0;
             _singleCts = new CancellationTokenSource();
             var compressor = new CompressionService(_ffmpegService.FFmpegPath);
 
             compressor.ProgressUpdated += (prog) =>
             {
-                Dispatcher.Invoke(() =>
+                long now = Environment.TickCount64;
+                if (prog.Percentage < 99.9 && now - _lastSingleProgressTick < 120)
                 {
-                    progressBar.Value = Math.Max(0, Math.Min(100, prog.Percentage));
-                    lblProgressPercentage.Text = $"{prog.Percentage:0.0}%";
-                    lblProgressMetrics.Text = prog.StatusSummary;
+                    return;
+                }
+                _lastSingleProgressTick = now;
+
+                double pct = Math.Max(0, Math.Min(100, prog.Percentage));
+                string summary = prog.StatusSummary;
+
+                Dispatcher.BeginInvoke(() =>
+                {
+                    progressBar.Value = pct;
+                    lblProgressPercentage.Text = $"{pct:0.0}%";
+                    lblProgressMetrics.Text = summary;
                 });
             };
 
-            compressor.LogReceived += (log) =>
-            {
-                AppendLog(log);
-            };
+            compressor.LogReceived += AppendLog;
 
             try
             {
                 var result = await compressor.CompressAsync(
-                    inputPath, 
-                    outputPath, 
-                    settings, 
-                    _currentVideoInfo, 
-                    deleteIncompleteOnCancel: _settingsService.CurrentSettings.DeleteIncompleteOutput, 
+                    inputPath,
+                    outputPath,
+                    settings,
+                    _currentVideoInfo,
+                    deleteIncompleteOnCancel: _settingsService.CurrentSettings.DeleteIncompleteOutput,
                     cancellationToken: _singleCts.Token);
 
                 if (result.Success)
                 {
                     _lastSuccessfulOutputFile = outputPath;
+                    _lastResult = result;
                     progressBar.Value = 100;
                     lblProgressPercentage.Text = "100%";
-                    lblProgressMetrics.Text = $"Finished in {result.Duration:mm\\:ss}";
+                    lblProgressMetrics.Text = string.Format(_locService.Get("FinishedIn"), result.Duration.ToString(@"mm\:ss"));
 
-                    // Results banner
                     borderResults.Visibility = Visibility.Visible;
-                    lblResultStats.Text = $"Input: {FileSizeHelper.FormatBytes(result.InputSizeBytes)}  ➔  Output: {FileSizeHelper.FormatBytes(result.OutputSizeBytes)}  |  Saved: {FileSizeHelper.FormatBytes(result.SavedBytes)} ({result.ReductionPercentage:0.0}%)";
+                    lblResultStats.Text = string.Format(
+                        _locService.Get("ResultStatsFormat"),
+                        FileSizeHelper.FormatBytes(result.InputSizeBytes),
+                        FileSizeHelper.FormatBytes(result.OutputSizeBytes),
+                        FileSizeHelper.FormatBytes(result.SavedBytes),
+                        result.ReductionPercentage);
 
-                    // Save SQLite History
                     string summary = $"{settings.VideoCodec}, CRF {settings.Crf}, {settings.Preset}, {settings.AudioCodec}";
                     _dbService.AddHistory(result, summary);
                     RefreshHistoryGrid();
                 }
                 else if (result.Cancelled)
                 {
-                    lblProgressMetrics.Text = "Compression cancelled.";
+                    lblProgressMetrics.Text = _locService.Get("CompressionCancelled");
                     AppendLog("[INFO] Operation cancelled by user.");
                 }
                 else
                 {
-                    lblProgressMetrics.Text = "Compression failed!";
-                    MessageBox.Show(this, $"Compression failed:\n\n{result.ErrorMessage}", "FFmpeg Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    lblProgressMetrics.Text = _locService.Get("CompressionFailed");
+                    MessageBox.Show(this, result.ErrorMessage, _locService.Get("DlgFfmpegErrorTitle"), MessageBoxButton.OK, MessageBoxImage.Error);
                 }
             }
             catch (Exception ex)
             {
-                lblProgressMetrics.Text = "Error!";
-                MessageBox.Show(this, $"Unexpected error:\n{ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                lblProgressMetrics.Text = _locService.Get("CompressionFailed");
+                MessageBox.Show(this, $"{_locService.Get("DlgUnexpectedError")}\n{ex.Message}", _locService.Get("DlgErrorTitle"), MessageBoxButton.OK, MessageBoxImage.Error);
             }
             finally
             {
@@ -880,7 +1125,7 @@ namespace FFmpegVideoCompressor
             if (_isSingleCompressing && _singleCts != null)
             {
                 btnCancel.IsEnabled = false;
-                lblProgressMetrics.Text = "Cancelling...";
+                lblProgressMetrics.Text = _locService.Get("Cancelling");
                 _singleCts.Cancel();
             }
         }
@@ -890,7 +1135,7 @@ namespace FFmpegVideoCompressor
             string inputPath = txtInputPath.Text.Trim();
             if (string.IsNullOrWhiteSpace(inputPath) || !File.Exists(inputPath))
             {
-                MessageBox.Show(this, "Please select an existing video file first.", "No File", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(this, _locService.Get("DlgNoFileMsg"), _locService.Get("DlgNoFileTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -910,7 +1155,7 @@ namespace FFmpegVideoCompressor
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show(this, $"Could not open file: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageBox.Show(this, ex.Message, _locService.Get("DlgErrorTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
             }
         }
@@ -935,26 +1180,70 @@ namespace FFmpegVideoCompressor
 
         private void RefreshQueueGrid()
         {
-            dgvQueue.ItemsSource = null;
-            dgvQueue.ItemsSource = _queueService.Items.ToList();
+            var latest = _queueService.Items;
+
+            // Sync ObservableCollection in-place instead of resetting ItemsSource (avoids DataGrid rebuilds)
+            bool sameStructure = latest.Count == _queueItems.Count &&
+                                 latest.Select(x => x.Id).SequenceEqual(_queueItems.Select(x => x.Id));
+
+            if (!sameStructure)
+            {
+                _queueItems.Clear();
+                foreach (var item in latest)
+                {
+                    item.NotifyLocalizationChanged();
+                    _queueItems.Add(item);
+                }
+            }
+            else
+            {
+                foreach (var item in _queueItems)
+                {
+                    item.NotifyLocalizationChanged();
+                }
+            }
+
+            UpdateQueueSummary(latest);
         }
+
+        private void UpdateQueueSummary(IReadOnlyList<QueueItem> items)
+        {
+            if (lblQueueSummary == null) return;
+            int waiting = 0, completed = 0, failed = 0;
+            for (int i = 0; i < items.Count; i++)
+            {
+                switch (items[i].Status)
+                {
+                    case QueueStatus.Waiting: waiting++; break;
+                    case QueueStatus.Completed: completed++; break;
+                    case QueueStatus.Failed: failed++; break;
+                }
+            }
+            lblQueueSummary.Text = string.Format(_locService.Get("QueueSummary"), items.Count, waiting, completed, failed);
+        }
+
+        private void OnQueueStarted() => Dispatcher.BeginInvoke(() => UpdateQueueButtons(running: true));
+        private void OnQueueCompleted() => Dispatcher.BeginInvoke(() => UpdateQueueButtons(running: false));
+        private void OnQueueLogMessage(string msg) => AppendLog($"[BATCH] {msg}");
 
         private void OnQueueItemStatusChanged(QueueItem item)
         {
-            Dispatcher.Invoke(RefreshQueueGrid);
+            _queueSummaryDirty = true;
+            Dispatcher.BeginInvoke(() => RefreshQueueGrid());
         }
 
         private void OnQueueItemProgressUpdated(QueueItem item, CompressionProgress prog)
         {
-            Dispatcher.Invoke(RefreshQueueGrid);
+            // QueueItem raises INotifyPropertyChanged directly on bound properties; just mark summary dirty if needed
+            _queueSummaryDirty = true;
         }
 
         private void btnAddFilesQueue_Click(object sender, RoutedEventArgs e)
         {
             var ofd = new OpenFileDialog
             {
-                Title = "Add Videos to Queue",
-                Filter = "Video Files (*.mp4;*.mkv;*.mov;*.avi;*.webm;*.flv;*.ts;*.m4v)|*.mp4;*.mkv;*.mov;*.avi;*.webm;*.flv;*.ts;*.m4v|All Files (*.*)|*.*",
+                Title = _locService.Get("DlgAddVideosTitle"),
+                Filter = MediaFileHelper.VideoFileFilter,
                 Multiselect = true
             };
 
@@ -973,7 +1262,7 @@ namespace FFmpegVideoCompressor
         {
             var ofd = new OpenFileDialog
             {
-                Title = "Select Folder with Videos",
+                Title = _locService.Get("DlgSelectFolderTitle"),
                 CheckFileExists = false,
                 FileName = "Select Folder"
             };
@@ -983,14 +1272,13 @@ namespace FFmpegVideoCompressor
                 string? dir = Path.GetDirectoryName(ofd.FileName);
                 if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
                 {
-                    var extensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".ts", ".m4v" };
                     var files = Directory.GetFiles(dir, "*.*", SearchOption.TopDirectoryOnly)
-                                         .Where(f => extensions.Contains(Path.GetExtension(f)))
+                                         .Where(MediaFileHelper.IsVideoFile)
                                          .ToList();
 
                     if (files.Count == 0)
                     {
-                        MessageBox.Show(this, "No supported video files found in folder.", "No Videos Found", MessageBoxButton.OK, MessageBoxImage.Information);
+                        MessageBox.Show(this, _locService.Get("DlgNoVideosFoundMsg"), _locService.Get("DlgNoVideosFoundTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
                         return;
                     }
 
@@ -1000,7 +1288,7 @@ namespace FFmpegVideoCompressor
                         _queueService.AddItem(file, settings);
                     }
                     RefreshQueueGrid();
-                    MessageBox.Show(this, $"Added {files.Count} video files to queue.", "Added", MessageBoxButton.OK, MessageBoxImage.Information);
+                    MessageBox.Show(this, string.Format(_locService.Get("DlgAddedMsg"), files.Count), _locService.Get("DlgAddedTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
                 }
             }
         }
@@ -1018,10 +1306,9 @@ namespace FFmpegVideoCompressor
         {
             if (!_ffmpegService.IsConfigured)
             {
-                MessageBox.Show(this, "FFmpeg is not configured. Please check Settings.", "FFmpeg Missing", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, _locService.Get("DlgFfmpegMissingMsg"), _locService.Get("DlgFfmpegMissingTitle"), MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
-
             _queueService.StartQueue();
         }
 
@@ -1039,10 +1326,7 @@ namespace FFmpegVideoCompressor
             }
         }
 
-        private void btnStopQueue_Click(object sender, RoutedEventArgs e)
-        {
-            _queueService.StopQueue();
-        }
+        private void btnStopQueue_Click(object sender, RoutedEventArgs e) => _queueService.StopQueue();
 
         private void btnRetryFailed_Click(object sender, RoutedEventArgs e)
         {
@@ -1058,7 +1342,7 @@ namespace FFmpegVideoCompressor
 
         private void btnClearQueueAll_Click(object sender, RoutedEventArgs e)
         {
-            if (MessageBox.Show(this, "Clear all queue items?", "Clear Queue", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+            if (MessageBox.Show(this, _locService.Get("DlgClearQueueMsg"), _locService.Get("DlgClearQueueTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
             {
                 _queueService.ClearAll();
                 RefreshQueueGrid();
@@ -1079,14 +1363,18 @@ namespace FFmpegVideoCompressor
 
         private void RefreshHistoryGrid()
         {
+            var records = _dbService.GetHistory(150);
             dgvHistory.ItemsSource = null;
-            dgvHistory.ItemsSource = _dbService.GetHistory(150);
+            dgvHistory.ItemsSource = records;
+
+            if (lblHistorySummary != null)
+            {
+                long totalSaved = records.Sum(r => r.SavedSize);
+                lblHistorySummary.Text = string.Format(_locService.Get("HistorySummary"), records.Count, FileSizeHelper.FormatBytes(totalSaved));
+            }
         }
 
-        private void btnRefreshHistory_Click(object sender, RoutedEventArgs e)
-        {
-            RefreshHistoryGrid();
-        }
+        private void btnRefreshHistory_Click(object sender, RoutedEventArgs e) => RefreshHistoryGrid();
 
         private void btnPlayHistory_Click(object sender, RoutedEventArgs e)
         {
@@ -1106,7 +1394,7 @@ namespace FFmpegVideoCompressor
 
         private void btnClearHistoryGrid_Click(object sender, RoutedEventArgs e)
         {
-            if (MessageBox.Show(this, "Clear all history from SQLite database?", "Confirm Clear", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+            if (MessageBox.Show(this, _locService.Get("DlgClearHistoryMsg"), _locService.Get("DlgClearHistoryTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
             {
                 _dbService.ClearHistory();
                 RefreshHistoryGrid();
@@ -1119,8 +1407,12 @@ namespace FFmpegVideoCompressor
 
         private async void btnReScanCaps_Click(object sender, RoutedEventArgs e)
         {
-            await InitializeFFmpegAsync();
-            MessageBox.Show(this, "Capabilities re-scanned.", "Done", MessageBoxButton.OK, MessageBoxImage.Information);
+            _hasShownMissingDialog = false;
+            await InitializeFFmpegAsync(showDialogOnFailure: true);
+            if (_ffmpegService.IsConfigured)
+            {
+                MessageBox.Show(this, _locService.Get("DlgRescanDoneMsg"), _locService.Get("DlgRescanDoneTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
+            }
         }
 
         private void OnSettingsSaved(AppSettings settings)
@@ -1128,38 +1420,72 @@ namespace FFmpegVideoCompressor
             Dispatcher.Invoke(() =>
             {
                 ApplySettingsToUi();
+                UpdateThemeButtonLabel();
                 UpdateCommandPreview();
             });
         }
 
         private void AppendLog(string message)
         {
-            Dispatcher.Invoke(() =>
+            // Persist errors/warnings to the Logs/ folder as well as UI queue
+            if (message.Contains("[ERROR]", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("[EXCEPTION]", StringComparison.OrdinalIgnoreCase))
             {
-                if (txtLog.Text.Length > 30000)
+                LoggerService.Instance.Error(message);
+            }
+            else if (message.Contains("[WARN]", StringComparison.OrdinalIgnoreCase))
+            {
+                LoggerService.Instance.Warning(message);
+            }
+
+            // Enqueue without blocking background FFmpeg threads; flushed in batches by _uiFlushTimer
+            string timestamp = DateTime.Now.ToString("HH:mm:ss");
+            _pendingLogs.Enqueue($"[{timestamp}] {message}");
+        }
+
+        private void UiFlushTimer_Tick(object? sender, EventArgs e)
+        {
+            if (!_pendingLogs.IsEmpty)
+            {
+                _logBuilder.Clear();
+                int count = 0;
+                while (count < LogFlushBatchLimit && _pendingLogs.TryDequeue(out var line))
                 {
-                    txtLog.Clear();
+                    _logBuilder.AppendLine(line);
+                    count++;
                 }
 
-                string timestamp = DateTime.Now.ToString("HH:mm:ss");
-                txtLog.AppendText($"[{timestamp}] {message}{Environment.NewLine}");
-                txtLog.ScrollToEnd();
-            });
+                if (_logBuilder.Length > 0)
+                {
+                    if (txtLog.Text.Length > MaxLogChars)
+                    {
+                        int keepFrom = Math.Max(0, txtLog.Text.Length - (MaxLogChars / 2));
+                        txtLog.Text = txtLog.Text.Substring(keepFrom);
+                    }
+
+                    txtLog.AppendText(_logBuilder.ToString());
+                    txtLog.ScrollToEnd();
+                }
+            }
+
+            if (_queueSummaryDirty && viewQueue.Visibility == Visibility.Visible)
+            {
+                _queueSummaryDirty = false;
+                UpdateQueueSummary(_queueItems);
+            }
+        }
+
+        private void btnOpenLogsFolder_Click(object sender, RoutedEventArgs e)
+        {
+            string logsDir = LoggerService.Instance.LogsDirectory;
+            Directory.CreateDirectory(logsDir);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{logsDir}\"") { UseShellExecute = true });
         }
 
         private void btnClearLog_Click(object sender, RoutedEventArgs e)
         {
+            while (_pendingLogs.TryDequeue(out _)) { }
             txtLog.Clear();
-        }
-
-        private static bool IsVideoFile(string path)
-        {
-            string ext = Path.GetExtension(path);
-            var valid = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".ts", ".m4v", ".wmv", ".3gp"
-            };
-            return valid.Contains(ext);
         }
 
         private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
@@ -1167,10 +1493,10 @@ namespace FFmpegVideoCompressor
             if (_isSingleCompressing || _queueService.IsRunning)
             {
                 var choice = MessageBox.Show(
-                    this, 
-                    "A video compression job is currently running in background!\nAre you sure you want to stop and exit?", 
-                    "Exit Confirmation", 
-                    MessageBoxButton.YesNo, 
+                    this,
+                    _locService.Get("DlgExitMsg"),
+                    _locService.Get("DlgExitTitle"),
+                    MessageBoxButton.YesNo,
                     MessageBoxImage.Warning);
 
                 if (choice == MessageBoxResult.No)
@@ -1182,6 +1508,20 @@ namespace FFmpegVideoCompressor
                 _singleCts?.Cancel();
                 _queueService.StopQueue();
             }
+
+            _uiFlushTimer.Stop();
+            _probeCts?.Cancel();
+            _probeCts?.Dispose();
+            _probeCts = null;
+
+            _queueService.ItemStatusChanged -= OnQueueItemStatusChanged;
+            _queueService.ItemProgressUpdated -= OnQueueItemProgressUpdated;
+            _queueService.QueueStarted -= OnQueueStarted;
+            _queueService.QueueCompleted -= OnQueueCompleted;
+            _queueService.LogMessage -= OnQueueLogMessage;
+            _settingsService.SettingsSaved -= OnSettingsSaved;
+            _locService.LanguageChanged -= OnLanguageChanged;
+            _themeService.ThemeChanged -= OnThemeChanged;
         }
 
         #endregion

@@ -2,11 +2,11 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:services="clr-namespace:FFmpegVideoCompressor.Services"
-        Title="Settings — FFmpeg Video Compressor" 
-        Height="620" Width="720"
+        Title="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[SettingsWindowTitle]}"
+        Height="680" Width="740"
         WindowStartupLocation="CenterOwner"
-        Background="{StaticResource BrushBackground}"
-        Foreground="{StaticResource BrushTextPrimary}"
+        Background="{DynamicResource BrushBackground}"
+        Foreground="{DynamicResource BrushTextPrimary}"
         FlowDirection="{Binding Source={x:Static services:LocalizationService.Instance}, Path=FlowDirectionString}"
         ResizeMode="NoResize"
         ShowInTaskbar="False">
@@ -19,56 +19,91 @@
         </Grid.RowDefinitions>
 
         <!-- Header -->
-        <StackPanel Grid.Row="0" Margin="0,0,0,16">
-            <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[SettingsTitle]}" 
-                       FontSize="18" FontWeight="Bold" Foreground="{StaticResource BrushTextPrimary}"/>
+        <StackPanel Grid.Row="0" Margin="0,0,0,14">
+            <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[SettingsTitle]}"
+                       FontSize="20"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource BrushTextPrimary}"/>
         </StackPanel>
 
-        <!-- Main Body -->
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,0,0,16">
-            <StackPanel>
-                <!-- FFmpeg Executables Card -->
+        <!-- Content -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,0,0,14">
+            <StackPanel Margin="0,0,4,0">
+
+                <!-- Appearance & Language Card -->
                 <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                     <StackPanel>
-                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FFmpegExecs]}" 
-                                   FontWeight="Bold" FontSize="14" Foreground="{StaticResource BrushPrimary}" Margin="0,0,0,10"/>
-                        
-                        <!-- FFmpeg Path -->
-                        <TextBlock Text="ffmpeg.exe Path:" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
-                        <Grid Margin="0,0,0,10">
+                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AppearanceSection]}"
+                                   Style="{StaticResource SectionLabel}"
+                                   Margin="0,0,0,12"/>
+
+                        <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBox x:Name="txtFfmpegPath" Grid.Column="0" Margin="0,0,8,0"/>
-                            <Button x:Name="btnBrowseFfmpeg" Grid.Column="1" Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Browse]}" 
-                                    Style="{StaticResource ModernButton}" Click="btnBrowseFfmpeg_Click" Width="80"/>
-                        </Grid>
-
-                        <!-- FFprobe Path -->
-                        <TextBlock Text="ffprobe.exe Path:" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
-                        <Grid Margin="0,0,0,10">
-                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="16"/>
                                 <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBox x:Name="txtFfprobePath" Grid.Column="0" Margin="0,0,8,0"/>
-                            <Button x:Name="btnBrowseFfprobe" Grid.Column="1" Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Browse]}" 
-                                    Style="{StaticResource ModernButton}" Click="btnBrowseFfprobe_Click" Width="80"/>
-                        </Grid>
 
-                        <Button x:Name="btnAutoDetect" Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AutoDetect]}" 
-                                Style="{StaticResource ModernButton}" HorizontalAlignment="Right" Click="btnAutoDetect_Click" Width="140"/>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[ThemeLabel]}" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="cmbTheme" SelectionChanged="cmbTheme_SelectionChanged"/>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[LanguageLabel]}" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="cmbLanguage" SelectionChanged="cmbLanguage_SelectionChanged"/>
+                            </StackPanel>
+                        </Grid>
                     </StackPanel>
                 </Border>
 
-                <!-- Defaults Preferences Card -->
+                <!-- FFmpeg Executables Card -->
                 <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                     <StackPanel>
-                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Defaults]}" 
-                                   FontWeight="Bold" FontSize="14" Foreground="{StaticResource BrushPrimary}" Margin="0,0,0,12"/>
+                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FFmpegExecs]}"
+                                   Style="{StaticResource SectionLabel}"
+                                   Margin="0,0,0,12"/>
 
-                        <!-- Grid 2-columns -->
+                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FfmpegPathLabel]}" Style="{StaticResource FieldLabel}"/>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="txtFfmpegPath" Grid.Column="0" FlowDirection="LeftToRight" Margin="0,0,8,0"/>
+                            <Button x:Name="btnBrowseFfmpeg" Grid.Column="1"
+                                    Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Browse]}"
+                                    Style="{StaticResource ModernButton}" Click="btnBrowseFfmpeg_Click" Width="90"/>
+                        </Grid>
+
+                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FfprobePathLabel]}" Style="{StaticResource FieldLabel}"/>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="txtFfprobePath" Grid.Column="0" FlowDirection="LeftToRight" Margin="0,0,8,0"/>
+                            <Button x:Name="btnBrowseFfprobe" Grid.Column="1"
+                                    Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Browse]}"
+                                    Style="{StaticResource ModernButton}" Click="btnBrowseFfprobe_Click" Width="90"/>
+                        </Grid>
+
+                        <Button x:Name="btnAutoDetect"
+                                Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AutoDetect]}"
+                                Style="{StaticResource ModernButton}"
+                                HorizontalAlignment="Right"
+                                Click="btnAutoDetect_Click"
+                                Padding="16,6"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Default Preferences Card -->
+                <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Defaults]}"
+                                   Style="{StaticResource SectionLabel}"
+                                   Margin="0,0,0,12"/>
+
                         <Grid Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -77,64 +112,97 @@
                             </Grid.ColumnDefinitions>
 
                             <StackPanel Grid.Column="0">
-                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[VideoCodec]}" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
+                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[VideoCodec]}" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox x:Name="cmbVideoCodec" Margin="0,0,0,10"/>
 
-                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[HwAccel]}" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
+                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[HwAccel]}" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox x:Name="cmbHwAccel" Margin="0,0,0,10"/>
 
-                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Preset]}" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
-                                <ComboBox x:Name="cmbPreset" Margin="0,0,0,10"/>
+                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Preset]}" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="cmbPreset"/>
                             </StackPanel>
 
                             <StackPanel Grid.Column="2">
-                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AudioCodec]}" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
+                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AudioCodec]}" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox x:Name="cmbAudioCodec" Margin="0,0,0,10"/>
 
-                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AudioBitrate]}" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
+                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[AudioBitrate]}" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox x:Name="cmbAudioBitrate" Margin="0,0,0,10"/>
 
-                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Container]}" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
-                                <ComboBox x:Name="cmbContainer" Margin="0,0,0,10"/>
+                                <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Container]}" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox x:Name="cmbContainer"/>
                             </StackPanel>
                         </Grid>
 
-                        <!-- CRF -->
-                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Crf]}" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
+                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Crf]}" Style="{StaticResource FieldLabel}"/>
                         <Grid Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="50"/>
+                                <ColumnDefinition Width="48"/>
                             </Grid.ColumnDefinitions>
                             <Slider x:Name="sliderCrf" Minimum="0" Maximum="51" Value="22" Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                            <TextBlock Text="{Binding ElementName=sliderCrf, Path=Value}" Grid.Column="1" FontWeight="Bold" FontSize="14" Foreground="{StaticResource BrushPrimary}" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                            <Border Grid.Column="1" Background="{DynamicResource BrushPrimaryFill}" CornerRadius="4" Padding="6,2" VerticalAlignment="Center" HorizontalAlignment="Center">
+                                <TextBlock Text="{Binding ElementName=sliderCrf, Path=Value}"
+                                           FontWeight="SemiBold"
+                                           FontSize="12.5"
+                                           Foreground="{DynamicResource BrushTextOnAccent}"/>
+                            </Border>
                         </Grid>
 
-                        <!-- Default Output Folder -->
-                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[OutputFolder]}" Foreground="{StaticResource BrushTextSecondary}" Margin="0,0,0,4"/>
+                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[OutputFolder]}" Style="{StaticResource FieldLabel}"/>
                         <Grid Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBox x:Name="txtDefaultOut" Grid.Column="0" Margin="0,0,8,0"/>
-                            <Button x:Name="btnBrowseOut" Grid.Column="1" Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Browse]}" 
-                                    Style="{StaticResource ModernButton}" Click="btnBrowseOut_Click" Width="80"/>
+                            <TextBox x:Name="txtDefaultOut" Grid.Column="0" FlowDirection="LeftToRight" Margin="0,0,8,0"/>
+                            <Button x:Name="btnBrowseOut" Grid.Column="1"
+                                    Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Browse]}"
+                                    Style="{StaticResource ModernButton}" Click="btnBrowseOut_Click" Width="90"/>
                         </Grid>
 
-                        <CheckBox x:Name="chkFastStart" Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FastStart]}" IsChecked="True" Margin="0,0,0,8"/>
-                        <CheckBox x:Name="chkDeleteIncomplete" Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[DeleteIncomplete]}" IsChecked="True" Margin="0,0,0,4"/>
+                        <CheckBox x:Name="chkFastStart"
+                                  Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[FastStart]}"
+                                  IsChecked="True" Margin="0,0,0,8"/>
+                        <CheckBox x:Name="chkDeleteIncomplete"
+                                  Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[DeleteIncomplete]}"
+                                  IsChecked="True"/>
                     </StackPanel>
                 </Border>
 
                 <!-- SQLite DB Card -->
                 <Border Style="{StaticResource CardBorder}">
                     <StackPanel>
-                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[SqliteDb]}" 
-                                   FontWeight="Bold" FontSize="14" Foreground="{StaticResource BrushPrimary}" Margin="0,0,0,8"/>
-                        <TextBlock x:Name="txtDbPath" Foreground="{StaticResource BrushTextSecondary}" TextWrapping="Wrap" Margin="0,0,0,10"/>
-                        <Button x:Name="btnClearHistory" Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[ClearHistory]}" 
-                                Style="{StaticResource ModernButton}" HorizontalAlignment="Right" Click="btnClearHistory_Click" Width="140"/>
+                        <TextBlock Text="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[SqliteDb]}"
+                                   Style="{StaticResource SectionLabel}"
+                                   Margin="0,0,0,8"/>
+                        <TextBlock x:Name="txtDbPath"
+                                   FlowDirection="LeftToRight"
+                                   HorizontalAlignment="Left"
+                                   Foreground="{DynamicResource BrushTextSecondary}"
+                                   TextWrapping="Wrap"
+                                   FontSize="12"
+                                   Margin="0,0,0,4"/>
+                        <TextBlock x:Name="txtLogsPath"
+                                   FlowDirection="LeftToRight"
+                                   HorizontalAlignment="Left"
+                                   Foreground="{DynamicResource BrushTextSecondary}"
+                                   TextWrapping="Wrap"
+                                   FontSize="12"
+                                   Margin="0,0,0,10"/>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button x:Name="btnOpenLogs"
+                                    Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[OpenLogsFolder]}"
+                                    Style="{StaticResource ModernButton}"
+                                    Margin="0,0,8,0"
+                                    Click="btnOpenLogs_Click"
+                                    Padding="16,6"/>
+                            <Button x:Name="btnClearHistory"
+                                    Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[ClearHistory]}"
+                                    Style="{StaticResource ModernButton}"
+                                    Click="btnClearHistory_Click"
+                                    Padding="16,6"/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
             </StackPanel>
@@ -142,10 +210,17 @@
 
         <!-- Actions -->
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button x:Name="btnCancel" Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Cancel]}" 
-                    Style="{StaticResource ModernButton}" Width="100" Margin="0,0,10,0" Click="btnCancel_Click"/>
-            <Button x:Name="btnSave" Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Save]}" 
-                    Style="{StaticResource PrimaryButton}" Width="140" Click="btnSave_Click"/>
+            <Button x:Name="btnCancel"
+                    Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Cancel]}"
+                    Style="{StaticResource ModernButton}"
+                    Width="110" Height="36"
+                    Margin="0,0,8,0"
+                    Click="btnCancel_Click"/>
+            <Button x:Name="btnSave"
+                    Content="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[Save]}"
+                    Style="{StaticResource PrimaryButton}"
+                    Width="140" Height="36"
+                    Click="btnSave_Click"/>
         </StackPanel>
     </Grid>
 </Window>

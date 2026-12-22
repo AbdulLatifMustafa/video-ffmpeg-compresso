@@ -39,11 +39,11 @@ namespace FFmpegVideoCompressor.Models
             if (string.IsNullOrWhiteSpace(OutputFolder) || string.IsNullOrWhiteSpace(OutputFileName))
                 return string.Empty;
 
-            string ext = "." + ContainerFormat.ToLowerInvariant();
+            string safeContainer = string.IsNullOrWhiteSpace(ContainerFormat) ? "mp4" : ContainerFormat.Trim().ToLowerInvariant();
+            string ext = "." + safeContainer;
             string fileNameWithExt = OutputFileName;
             if (!fileNameWithExt.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
             {
-                // Remove existing extension if any, then add desired
                 string baseName = Path.GetFileNameWithoutExtension(fileNameWithExt);
                 fileNameWithExt = baseName + ext;
             }

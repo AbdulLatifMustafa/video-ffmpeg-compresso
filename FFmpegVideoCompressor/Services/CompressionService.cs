@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -13,7 +14,16 @@ namespace FFmpegVideoCompressor.Services
 {
     public class CompressionService
     {
+        private const int MaxErrorLogLines = 200;
+        private const long ProgressThrottleMs = 120;
+
+        private static readonly Regex StderrProgressRegex = new(
+            @"frame=\s*(\d+)\s+fps=\s*([\d\.]+).*?time=\s*(\d{2}:\d{2}:\d{2}\.?\d*).*?speed=\s*([\d\.]+)x",
+            RegexOptions.Compiled);
+
         private readonly string _ffmpegPath;
+        private long _lastEmitTick;
+        private bool _hasOutTimeUs;
 
         public event Action<CompressionProgress>? ProgressUpdated;
         public event Action<string>? LogReceived;
@@ -24,21 +34,23 @@ namespace FFmpegVideoCompressor.Services
         }
 
         public async Task<CompressionResult> CompressAsync(
-            string inputPath, 
-            string outputPath, 
-            CompressionSettings settings, 
-            VideoInfo? videoInfo, 
+            string inputPath,
+            string outputPath,
+            CompressionSettings settings,
+            VideoInfo? videoInfo,
             bool deleteIncompleteOnCancel = true,
             CancellationToken cancellationToken = default)
         {
             var stopwatch = Stopwatch.StartNew();
+            _lastEmitTick = 0;
+            _hasOutTimeUs = false;
+
             var result = new CompressionResult
             {
                 InputFilePath = inputPath,
                 OutputFilePath = outputPath
             };
 
-            // Basic validations
             if (!File.Exists(inputPath))
             {
                 result.Success = false;
@@ -64,11 +76,10 @@ namespace FFmpegVideoCompressor.Services
                     Directory.CreateDirectory(outDir);
                 }
 
-                // Check free disk space if possible
                 if (!string.IsNullOrWhiteSpace(outDir))
                 {
                     var drive = new DriveInfo(Path.GetPathRoot(outDir) ?? "C:\\");
-                    if (drive.IsReady && drive.AvailableFreeSpace < 50 * 1024 * 1024) // < 50MB
+                    if (drive.IsReady && drive.AvailableFreeSpace < 50L * 1024 * 1024)
                     {
                         result.Success = false;
                         result.ErrorMessage = "Insufficient disk space on the target drive.";
@@ -83,7 +94,6 @@ namespace FFmpegVideoCompressor.Services
                 return result;
             }
 
-            // Build arguments with progress pipe
             string arguments = CommandBuilder.BuildArguments(inputPath, outputPath, settings, includeProgress: true);
 
             LogReceived?.Invoke($"[INFO] Starting compression: {Path.GetFileName(inputPath)}");
@@ -94,7 +104,9 @@ namespace FFmpegVideoCompressor.Services
                 TotalTime = videoInfo?.Duration ?? TimeSpan.Zero
             };
 
-            var errorLog = new StringBuilder();
+            // Fixed-capacity rolling ring of recent stderr lines to avoid unbounded memory usage on long encodes
+            var errorLines = new Queue<string>(MaxErrorLogLines);
+            var errorLock = new object();
             bool isCancelled = false;
 
             using var process = new Process();
@@ -110,19 +122,22 @@ namespace FFmpegVideoCompressor.Services
                 StandardErrorEncoding = Encoding.UTF8
             };
 
-            // Stderr captures human logs and errors
-            process.ErrorDataReceived += (s, e) =>
+            process.ErrorDataReceived += (_, e) =>
             {
-                if (!string.IsNullOrWhiteSpace(e.Data))
+                if (string.IsNullOrWhiteSpace(e.Data)) return;
+
+                lock (errorLock)
                 {
-                    errorLog.AppendLine(e.Data);
-                    LogReceived?.Invoke(e.Data);
-                    ParseStderrFallback(e.Data, progress, videoInfo);
+                    if (errorLines.Count >= MaxErrorLogLines)
+                        errorLines.Dequeue();
+                    errorLines.Enqueue(e.Data);
                 }
+
+                LogReceived?.Invoke(e.Data);
+                ParseStderrFallback(e.Data, progress, videoInfo);
             };
 
-            // Stdout captures machine-readable -progress pipe:1
-            process.OutputDataReceived += (s, e) =>
+            process.OutputDataReceived += (_, e) =>
             {
                 if (!string.IsNullOrWhiteSpace(e.Data))
                 {
@@ -133,10 +148,18 @@ namespace FFmpegVideoCompressor.Services
             try
             {
                 process.Start();
+
+                // Lower CPU priority slightly so Windows and foreground apps stay responsive during encoding
+                try
+                {
+                    process.PriorityClass = ProcessPriorityClass.BelowNormal;
+                }
+                catch { }
+
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
 
-                var tcs = new TaskCompletionSource<bool>();
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 using var reg = cancellationToken.Register(() =>
                 {
                     isCancelled = true;
@@ -146,7 +169,7 @@ namespace FFmpegVideoCompressor.Services
                 });
 
                 var processWaitTask = Task.Run(() => process.WaitForExit());
-                var completedTask = await Task.WhenAny(processWaitTask, tcs.Task);
+                await Task.WhenAny(processWaitTask, tcs.Task);
 
                 stopwatch.Stop();
                 result.Duration = stopwatch.Elapsed;
@@ -176,23 +199,27 @@ namespace FFmpegVideoCompressor.Services
                     result.OutputSizeBytes = outFi.Length;
                     result.Success = true;
 
-                    // Update progress to 100%
                     progress.Percentage = 100;
                     progress.CurrentTime = progress.TotalTime;
                     ProgressUpdated?.Invoke(progress);
 
-                    LogReceived?.Invoke($"[SUCCESS] Compression finished successfully in {stopwatch.Elapsed:mm\\:ss}!");
+                    LogReceived?.Invoke($"[SUCCESS] Compression finished in {stopwatch.Elapsed:mm\\:ss}.");
                     LogReceived?.Invoke($"[STATS] Input: {FileSizeHelper.FormatBytes(result.InputSizeBytes)} | Output: {FileSizeHelper.FormatBytes(result.OutputSizeBytes)} | Saved: {FileSizeHelper.FormatBytes(result.SavedBytes)} ({result.ReductionPercentage:0.0}%)");
                 }
                 else
                 {
                     result.Success = false;
-                    string errSummary = ExtractKeyErrorMessage(errorLog.ToString());
-                    result.ErrorMessage = string.IsNullOrWhiteSpace(errSummary) 
-                        ? $"FFmpeg exited with error code {process.ExitCode}." 
+                    string errSummary;
+                    lock (errorLock)
+                    {
+                        errSummary = ExtractKeyErrorMessage(errorLines);
+                    }
+                    result.ErrorMessage = string.IsNullOrWhiteSpace(errSummary)
+                        ? $"FFmpeg exited with error code {process.ExitCode}."
                         : errSummary;
 
                     LogReceived?.Invoke($"[ERROR] FFmpeg failed with exit code {process.ExitCode}: {result.ErrorMessage}");
+                    LoggerService.Instance.Error($"Compression failed for '{inputPath}' (exit {process.ExitCode}): {result.ErrorMessage}");
 
                     if (deleteIncompleteOnCancel && File.Exists(outputPath))
                     {
@@ -207,6 +234,7 @@ namespace FFmpegVideoCompressor.Services
                 result.Success = false;
                 result.ErrorMessage = $"Execution exception: {ex.Message}";
                 LogReceived?.Invoke($"[EXCEPTION] {ex.Message}");
+                LoggerService.Instance.Error($"Compression exception for '{inputPath}'.", ex);
             }
 
             return result;
@@ -214,113 +242,117 @@ namespace FFmpegVideoCompressor.Services
 
         private void ParseProgressPipe(string line, CompressionProgress progress, VideoInfo? videoInfo)
         {
-            var parts = line.Split('=', 2);
-            if (parts.Length != 2) return;
+            int eqIdx = line.IndexOf('=');
+            if (eqIdx <= 0) return;
 
-            string key = parts[0].Trim();
-            string val = parts[1].Trim();
-
-            bool updated = false;
+            string key = line.Substring(0, eqIdx).Trim();
+            string val = line.Substring(eqIdx + 1).Trim();
 
             switch (key)
             {
                 case "frame":
                     if (long.TryParse(val, out long f))
-                    {
                         progress.Frame = f;
-                        updated = true;
-                    }
                     break;
 
                 case "fps":
                     if (double.TryParse(val, NumberStyles.Any, CultureInfo.InvariantCulture, out double fps))
-                    {
                         progress.Fps = fps;
-                        updated = true;
-                    }
                     break;
 
                 case "out_time_us":
-                case "out_time_ms":
-                    if (long.TryParse(val, out long micros))
+                    if (long.TryParse(val, out long micros) && micros >= 0)
                     {
-                        // Some versions report microseconds, some milliseconds
-                        double seconds = (key == "out_time_us") ? micros / 1000000.0 : micros / 1000.0;
-                        progress.CurrentTime = TimeSpan.FromSeconds(seconds);
+                        _hasOutTimeUs = true;
+                        UpdateTimeProgress(progress, TimeSpan.FromSeconds(micros / 1_000_000.0), videoInfo);
+                    }
+                    break;
 
-                        if (videoInfo != null && videoInfo.DurationSeconds > 0)
-                        {
-                            progress.Percentage = Math.Min(99.9, Math.Max(0, (seconds / videoInfo.DurationSeconds) * 100.0));
-                        }
-                        updated = true;
+                case "out_time_ms":
+                    if (!_hasOutTimeUs && long.TryParse(val, out long msField) && msField >= 0)
+                    {
+                        // FFmpeg writes microseconds into out_time_ms in many builds
+                        UpdateTimeProgress(progress, TimeSpan.FromSeconds(msField / 1_000_000.0), videoInfo);
                     }
                     break;
 
                 case "out_time":
-                    if (TimeSpan.TryParse(val, out var timeSpan))
+                    if (!_hasOutTimeUs && TimeSpan.TryParse(val, out var timeSpan))
                     {
-                        progress.CurrentTime = timeSpan;
-                        if (videoInfo != null && videoInfo.DurationSeconds > 0)
-                        {
-                            progress.Percentage = Math.Min(99.9, Math.Max(0, (timeSpan.TotalSeconds / videoInfo.DurationSeconds) * 100.0));
-                        }
-                        updated = true;
+                        UpdateTimeProgress(progress, timeSpan, videoInfo);
                     }
                     break;
 
                 case "speed":
                     progress.Speed = val;
-                    updated = true;
                     break;
 
                 case "bitrate":
                     progress.Bitrate = val;
-                    updated = true;
                     break;
 
                 case "progress":
-                    if (val == "end")
+                    // Emit once per progress block (instead of 8x per block) and throttle to avoid UI load
+                    bool isEnd = val == "end";
+                    if (isEnd)
                     {
                         progress.Percentage = 100;
+                        ProgressUpdated?.Invoke(progress);
+                        _lastEmitTick = Environment.TickCount64;
                     }
-                    updated = true;
+                    else
+                    {
+                        EmitThrottled(progress);
+                    }
                     break;
             }
+        }
 
-            if (updated)
+        private static void UpdateTimeProgress(CompressionProgress progress, TimeSpan current, VideoInfo? videoInfo)
+        {
+            progress.CurrentTime = current;
+            if (videoInfo != null && videoInfo.DurationSeconds > 0)
             {
-                ProgressUpdated?.Invoke(progress);
+                progress.Percentage = Math.Min(99.9, Math.Max(0, (current.TotalSeconds / videoInfo.DurationSeconds) * 100.0));
             }
         }
 
         private void ParseStderrFallback(string line, CompressionProgress progress, VideoInfo? videoInfo)
         {
-            // Regex match for lines like "frame= 1234 fps= 45.2 q=28.0 size= 15360kB time=00:00:45.67 bitrate=2755.2kbits/s speed=1.85x"
-            var match = Regex.Match(line, @"frame=\s*(\d+)\s+fps=\s*([\d\.]+).*?time=\s*(\d{2}:\d{2}:\d{2}\.?\d*).*?speed=\s*([\d\.]+)x");
-            if (match.Success)
-            {
-                if (long.TryParse(match.Groups[1].Value, out long frame)) progress.Frame = frame;
-                if (double.TryParse(match.Groups[2].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out double fps)) progress.Fps = fps;
-                if (TimeSpan.TryParse(match.Groups[3].Value, out TimeSpan ts))
-                {
-                    progress.CurrentTime = ts;
-                    if (videoInfo != null && videoInfo.DurationSeconds > 0)
-                    {
-                        progress.Percentage = Math.Min(99.9, Math.Max(0, (ts.TotalSeconds / videoInfo.DurationSeconds) * 100.0));
-                    }
-                }
-                progress.Speed = match.Groups[4].Value + "x";
+            if (_hasOutTimeUs) return;
 
+            var match = StderrProgressRegex.Match(line);
+            if (!match.Success) return;
+
+            if (long.TryParse(match.Groups[1].Value, out long frame)) progress.Frame = frame;
+            if (double.TryParse(match.Groups[2].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out double fps)) progress.Fps = fps;
+            if (TimeSpan.TryParse(match.Groups[3].Value, out TimeSpan ts))
+            {
+                UpdateTimeProgress(progress, ts, videoInfo);
+            }
+            progress.Speed = match.Groups[4].Value + "x";
+
+            EmitThrottled(progress);
+        }
+
+        private void EmitThrottled(CompressionProgress progress)
+        {
+            long now = Environment.TickCount64;
+            if (now - _lastEmitTick >= ProgressThrottleMs)
+            {
+                _lastEmitTick = now;
                 ProgressUpdated?.Invoke(progress);
             }
         }
 
-        private static string ExtractKeyErrorMessage(string fullLog)
+        private static string ExtractKeyErrorMessage(Queue<string> lines)
         {
-            var lines = fullLog.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = lines.Length - 1; i >= 0; i--)
+            if (lines.Count == 0) return string.Empty;
+
+            var arr = lines.ToArray();
+            for (int i = arr.Length - 1; i >= 0; i--)
             {
-                string line = lines[i].Trim();
+                string line = arr[i].Trim();
                 if (line.StartsWith("Error", StringComparison.OrdinalIgnoreCase) ||
                     line.Contains("Conversion failed!", StringComparison.OrdinalIgnoreCase) ||
                     line.Contains("Unknown encoder", StringComparison.OrdinalIgnoreCase) ||

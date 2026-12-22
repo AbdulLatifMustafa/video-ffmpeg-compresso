@@ -18,7 +18,7 @@ namespace FFmpegVideoCompressor.Models
         
         public bool EnableFastStart { get; set; } = true;
         public bool DeleteIncompleteOutput { get; set; } = true;
-        public string Theme { get; set; } = "Dark";
+        public string Theme { get; set; } = "System";
         public int MaxConcurrentJobs { get; set; } = 1;
         public bool SaveHistoryToDb { get; set; } = true;
         public bool AutoResumePendingQueue { get; set; } = true;

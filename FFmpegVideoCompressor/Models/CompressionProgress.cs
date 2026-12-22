@@ -1,4 +1,5 @@
 using System;
+using FFmpegVideoCompressor.Services;
 
 namespace FFmpegVideoCompressor.Models
 {
@@ -13,16 +14,18 @@ namespace FFmpegVideoCompressor.Models
         public string Bitrate { get; set; } = string.Empty;
         public string RawLogLine { get; set; } = string.Empty;
 
-        public string FormattedCurrentTime => CurrentTime.TotalHours >= 1
-            ? CurrentTime.ToString(@"hh\:mm\:ss")
-            : CurrentTime.ToString(@"mm\:ss");
+        public string FormattedCurrentTime => Helpers.FileSizeHelper.FormatTime(CurrentTime);
 
-        public string FormattedTotalTime => TotalTime.TotalHours >= 1
-            ? TotalTime.ToString(@"hh\:mm\:ss")
-            : TotalTime.ToString(@"mm\:ss");
+        public string FormattedTotalTime => Helpers.FileSizeHelper.FormatTime(TotalTime);
 
-        public string StatusSummary => 
-            $"Progress: {Percentage:0.0}% | Time: {FormattedCurrentTime} / {FormattedTotalTime} | Speed: {Speed} | FPS: {Fps:0}";
+        public string StatusSummary
+        {
+            get
+            {
+                var loc = LocalizationService.Instance;
+                return $"{loc.Get("Progress")}: {Percentage:0.0}%  |  {loc.Get("MetaDuration")}: {FormattedCurrentTime} / {FormattedTotalTime}  |  {loc.Get("Speed")}: {Speed}  |  {loc.Get("MetaFps")}: {Fps:0}";
+            }
+        }
     }
 
     public class CompressionResult
@@ -34,10 +37,8 @@ namespace FFmpegVideoCompressor.Models
         public long InputSizeBytes { get; set; }
         public long OutputSizeBytes { get; set; }
         public long SavedBytes => Math.Max(0, InputSizeBytes - OutputSizeBytes);
-        
-        public double ReductionPercentage => InputSizeBytes > 0
-            ? ((double)SavedBytes / InputSizeBytes) * 100.0
-            : 0;
+
+        public double ReductionPercentage => Helpers.FileSizeHelper.CalculateReduction(InputSizeBytes, OutputSizeBytes);
 
         public TimeSpan Duration { get; set; }
         public string ErrorMessage { get; set; } = string.Empty;

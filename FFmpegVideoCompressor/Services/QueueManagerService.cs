@@ -10,10 +10,10 @@ using FFmpegVideoCompressor.Models;
 
 namespace FFmpegVideoCompressor.Services
 {
-    public class QueueManagerService
+    public class QueueManagerService : IQueueManagerService
     {
         private readonly DatabaseService _db;
-        private readonly FFmpegService _ffmpegService;
+        private readonly IFFmpegService _ffmpegService;
         private readonly List<QueueItem> _queue = new();
         private readonly object _lock = new();
 
@@ -30,7 +30,7 @@ namespace FFmpegVideoCompressor.Services
         public event Action? QueueCompleted;
         public event Action<string>? LogMessage;
 
-        public QueueManagerService(DatabaseService db, FFmpegService ffmpegService)
+        public QueueManagerService(DatabaseService db, IFFmpegService ffmpegService)
         {
             _db = db;
             _ffmpegService = ffmpegService;
@@ -124,12 +124,14 @@ namespace FFmpegVideoCompressor.Services
 
         public void ClearAll()
         {
+            // Stop worker before acquiring _lock to avoid deadlock with listeners reading Items
+            if (IsRunning)
+            {
+                StopQueue();
+            }
+
             lock (_lock)
             {
-                if (IsRunning)
-                {
-                    StopQueue();
-                }
                 _queue.Clear();
                 _db.ClearQueue();
             }
@@ -234,6 +236,7 @@ namespace FFmpegVideoCompressor.Services
             catch (Exception ex)
             {
                 LogMessage?.Invoke($"[QUEUE ERROR] Worker loop error: {ex.Message}");
+                LoggerService.Instance.Error("Batch queue worker loop error.", ex);
             }
             finally
             {
@@ -292,6 +295,7 @@ namespace FFmpegVideoCompressor.Services
                     item.Status = QueueStatus.Completed;
                     item.ProgressPercentage = 100;
                     item.OutputSizeBytes = result.OutputSizeBytes;
+                    item.ElapsedSeconds = result.Duration.TotalSeconds;
                     item.CompletedAt = DateTime.UtcNow;
                     _db.UpdateQueueItem(item);
 
@@ -317,6 +321,7 @@ namespace FFmpegVideoCompressor.Services
                 item.Status = QueueStatus.Failed;
                 item.ErrorMessage = ex.Message;
                 _db.UpdateQueueItem(item);
+                LoggerService.Instance.Error($"Queue item failed for '{item.InputFilePath}'.", ex);
             }
 
             ItemStatusChanged?.Invoke(item);
