@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:services="clr-namespace:FFmpegVideoCompressor.Services"
         Title="{Binding Source={x:Static services:LocalizationService.Instance}, Path=[MissingDialogTitle]}"
+        Icon="pack://application:,,,/Assets/app.ico"
         Width="600"
         SizeToContent="Height"
         MinHeight="400"

@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:services="clr-namespace:FFmpegVideoCompressor.Services"
         Title="{Binding Source={x:Static services:LocalizationService.Instance}, Path=WindowTitle}"
+        Icon="pack://application:,,,/Assets/app.ico"
         Height="860" Width="1280"
         MinHeight="720" MinWidth="1040"
         WindowStartupLocation="CenterScreen"
